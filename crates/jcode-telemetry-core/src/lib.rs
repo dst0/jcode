@@ -495,7 +495,9 @@ pub fn is_enabled() -> bool {
 /// Opt-out signals (`JCODE_NO_TELEMETRY`, `DO_NOT_TRACK`, the `no_telemetry`
 /// marker) always win over this opt-in.
 fn opt_in_marker_path() -> Option<std::path::PathBuf> {
-    storage::jcode_dir().ok().map(|d| d.join("telemetry_enabled"))
+    storage::jcode_dir()
+        .ok()
+        .map(|d| d.join("telemetry_enabled"))
 }
 
 fn opted_in() -> bool {
