@@ -14,12 +14,12 @@
     "crates/jcode-base/src/provider/tests.rs": 1211,
     "crates/jcode-base/src/provider/tests/model_resolution.rs": 2223,
     "crates/jcode-base/src/provider_catalog_tests.rs": 1350,
-    "crates/jcode-base/src/session_tests/cases.rs": 3112,
+    "crates/jcode-base/src/session_tests/cases.rs": 2955,
     "crates/jcode-base/src/usage/tests.rs": 1287,
     "crates/jcode-harness-api-server/src/translate_tests.rs": 3882,
     "crates/jcode-provider-anthropic-runtime/src/anthropic_tests.rs": 2039,
     "crates/jcode-provider-openrouter-runtime/src/openrouter_tests.rs": 3510,
-    "crates/jcode-telemetry-core/src/tests.rs": 1736,
+    "crates/jcode-telemetry-core/src/tests.rs": 1810,
     "crates/jcode-tui/src/tui/app/commands_cloud_tests.rs": 1288,
     "crates/jcode-tui/src/tui/app/remote_tests.rs": 1307,
     "crates/jcode-tui/src/tui/app/tests.rs": 1890,
@@ -27,7 +27,7 @@
     "crates/jcode-tui/src/tui/app/tests/onboarding_eval.rs": 3337,
     "crates/jcode-tui/src/tui/app/tests/onboarding_flow.rs": 1712,
     "crates/jcode-tui/src/tui/app/tests/remote_events_reload_01/part_01.rs": 1689,
-    "crates/jcode-tui/src/tui/app/tests/remote_events_reload_04.rs": 2581,
+    "crates/jcode-tui/src/tui/app/tests/remote_events_reload_04.rs": 2459,
     "crates/jcode-tui/src/tui/app/tests/remote_startup_input_02/part_01.rs": 2197,
     "crates/jcode-tui/src/tui/app/tests/remote_startup_input_03/part_01.rs": 1258,
     "crates/jcode-tui/src/tui/app/tests/scroll_copy_01/part_01.rs": 1404,
@@ -44,7 +44,7 @@
     "crates/jcode-tui/src/tui/ui_messages/tests.rs": 3598,
     "crates/jcode-tui/src/tui/ui_tests/prepare.rs": 1278,
     "crates/jcode-tui/src/tui/ui_tests/tools.rs": 1461,
-    "src/cli/commands_tests.rs": 1737
+    "src/cli/commands_tests.rs": 1751
   },
   "version": 1
 }
