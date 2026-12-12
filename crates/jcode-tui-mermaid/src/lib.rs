@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 //! Mermaid diagram rendering for terminal display
 //!
 //! Renders mermaid diagrams to PNG images, then displays them using
@@ -22,11 +23,25 @@ mod svg;
 use base64::Engine as _;
 use image::DynamicImage;
 use image::GenericImageView;
+#[cfg(all(
+    feature = "renderer",
+    not(all(feature = "mmdr-size-api", mmdr_size_api_available))
+))]
+use mermaid_rs_renderer::render::render_svg;
+#[cfg(all(
+    feature = "renderer",
+    feature = "mmdr-size-api",
+    mmdr_size_api_available
+))]
+use mermaid_rs_renderer::render::{
+    measure_svg_dimensions as mmdr_measure_svg_dimensions,
+    render_svg_with_dimensions as mmdr_render_svg_with_dimensions,
+};
+#[cfg(feature = "renderer")]
 use mermaid_rs_renderer::{
     config::{LayoutConfig, RenderConfig},
-    layout::compute_layout,
+    layout::{Layout, compute_layout},
     parser::parse_mermaid,
-    render::render_svg,
     theme::Theme,
 };
 use ratatui::prelude::*;
@@ -34,17 +49,86 @@ use ratatui::widgets::StatefulWidget;
 use ratatui_image::{
     CropOptions, Resize, ResizeEncodeRender, StatefulImage,
     picker::{Picker, ProtocolType, cap_parser::Parser},
-    protocol::StatefulProtocol,
+    protocol::{ImageSource, StatefulProtocol, StatefulProtocolType, sixel::Sixel},
 };
 use serde::Serialize;
-use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
 use std::fs;
 use std::hash::{Hash as _, Hasher};
 use std::panic;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, mpsc};
 use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) struct RenderProfile {
+    preferred_aspect_per_mille: Option<u16>,
+}
+
+impl RenderProfile {
+    fn from_preferred_aspect_ratio(ratio: Option<f32>) -> Self {
+        let preferred_aspect_per_mille = ratio
+            .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+            .map(|ratio| (ratio * 1000.0).round().clamp(100.0, 10_000.0) as u16);
+        Self {
+            preferred_aspect_per_mille,
+        }
+    }
+
+    fn preferred_aspect_ratio(self) -> Option<f32> {
+        self.preferred_aspect_per_mille
+            .map(|value| value as f32 / 1000.0)
+    }
+
+    #[cfg(feature = "renderer")]
+    fn cache_suffix(self) -> Option<String> {
+        self.preferred_aspect_per_mille
+            .map(|value| format!("_a{value}"))
+    }
+}
+
+thread_local! {
+    static RENDER_PROFILE_CONTEXT: Cell<RenderProfile> = Cell::new(RenderProfile::default());
+}
+
+fn current_render_profile() -> RenderProfile {
+    RENDER_PROFILE_CONTEXT.with(|profile| profile.get())
+}
+
+pub fn current_preferred_aspect_ratio_bucket() -> Option<u16> {
+    current_render_profile().preferred_aspect_per_mille
+}
+
+pub fn preferred_aspect_ratio_bucket(ratio: Option<f32>) -> Option<u16> {
+    RenderProfile::from_preferred_aspect_ratio(ratio).preferred_aspect_per_mille
+}
+
+struct RenderProfileGuard {
+    previous: RenderProfile,
+}
+
+impl Drop for RenderProfileGuard {
+    fn drop(&mut self) {
+        RENDER_PROFILE_CONTEXT.with(|profile| profile.set(self.previous));
+    }
+}
+
+fn push_render_profile(profile: RenderProfile) -> RenderProfileGuard {
+    let previous = RENDER_PROFILE_CONTEXT.with(|current| {
+        let previous = current.get();
+        current.set(profile);
+        previous
+    });
+    RenderProfileGuard { previous }
+}
+
+pub fn with_preferred_aspect_ratio<R>(ratio: Option<f32>, f: impl FnOnce() -> R) -> R {
+    let _guard = push_render_profile(RenderProfile::from_preferred_aspect_ratio(ratio));
+    f()
+}
 
 #[derive(Debug, Clone)]
 pub struct DiagramInfo {
@@ -124,10 +208,22 @@ pub use active::{
     set_streaming_preview_diagram, snapshot_active_diagrams,
 };
 
+#[path = "mermaid_model.rs"]
+mod model;
+pub use model::{
+    DiagramBlock, DiagramCacheKey, DiagramId, DiagramOrigin, DiagramRenderProfile,
+    DiagramRenderRequest, MermaidTheme, RenderArtifact, RenderError, RenderMode, RenderPriority,
+    RenderStatus, RenderTarget, normalize_aspect_ratio,
+};
+
 #[path = "mermaid_cache_render.rs"]
 mod cache_render;
 #[path = "mermaid_content.rs"]
 mod content_render;
+#[path = "mermaid_inline.rs"]
+mod inline_image;
+#[path = "mermaid_kitty_classic.rs"]
+mod kitty_classic;
 #[path = "mermaid_runtime.rs"]
 mod runtime;
 #[path = "mermaid_viewport.rs"]
@@ -136,47 +232,184 @@ mod viewport_render;
 mod widget_render;
 
 pub use cache_render::{
-    RenderResult, deferred_render_epoch, get_cached_path, is_mermaid_lang, render_mermaid,
-    render_mermaid_deferred, render_mermaid_deferred_with_registration, render_mermaid_sized,
-    render_mermaid_untracked,
+    RenderResult, debug_bump_deferred_render_epoch_for_tests, deferred_render_epoch,
+    evict_render_cache_for_content, get_cached_path, is_mermaid_lang,
+    notify_deferred_render_completed, render_mermaid, render_mermaid_deferred,
+    render_mermaid_deferred_with_registration, render_mermaid_deferred_with_stream_scope,
+    render_mermaid_sized, render_mermaid_untracked,
 };
+#[cfg(feature = "renderer")]
+pub use content_render::terminal_theme;
 pub use content_render::{
-    MermaidContent, diagram_placeholder_lines, error_to_lines, estimate_image_height,
-    image_widget_placeholder_markdown, parse_image_placeholder, result_to_content, result_to_lines,
-    terminal_theme, write_video_export_marker,
+    INLINE_DIAGRAM_MAX_ROWS, INLINE_FIT_MIN_ROWS, MermaidContent, TERMINAL_IMAGE_FALLBACK_NOTE,
+    diagram_placeholder_lines, error_to_lines, estimate_image_height,
+    image_widget_placeholder_markdown, inline_fit_geometry, inline_fit_geometry_upscaled,
+    inline_image_placeholder_lines, inline_transcript_aspect_goal,
+    inline_transcript_aspect_goal_with_font, parse_image_placeholder,
+    parse_inline_image_placeholder, result_to_content, result_to_lines,
+    text_image_fallback_note_line, transcript_preferred_aspect_ratio,
+    transcript_preferred_aspect_ratio_with_font, write_video_export_marker,
 };
+pub use inline_image::{
+    inline_image_dims, inline_image_id, inline_image_is_materialized, materialize_inline_image,
+    materialize_inline_image_by_id, rediscover_inline_image,
+};
+pub use kitty_classic::{
+    begin_terminal_image_frame, finish_terminal_image_frame, with_image_frame_offset,
+};
+pub use runtime::force_test_kitty_picker;
 pub use runtime::{
     error_lines_for, get_cached_png, get_font_size, image_protocol_available, init_picker,
-    is_video_export_mode, protocol_type, register_external_image, register_inline_image,
-    set_video_export_mode,
+    is_video_export_mode, native_image_protocol_available, protocol_type,
+    rediscover_external_image, register_external_image, register_inline_image,
+    register_markdown_image, register_markdown_image_with_dims, set_video_export_mode,
+    uses_text_image_fallback, with_image_protocol_override,
 };
-pub use viewport_render::{invalidate_render_state, render_image_widget_viewport};
+pub use viewport_render::{
+    InlineFitReadiness, inline_fit_readiness, invalidate_render_state, prewarm_inline_fit_state,
+    render_image_widget_fit_stable, render_image_widget_viewport,
+    render_image_widget_viewport_precise,
+};
 pub use widget_render::{render_image_widget, render_image_widget_fit, render_image_widget_scale};
 
+use cache_render::LAYOUT_CACHE_MAX;
+#[cfg(test)]
+use cache_render::calculate_render_size;
 use cache_render::{
     CachedDiagram, MermaidCache, RENDER_CACHE_MAX, RENDER_WIDTH_BUCKET_CELLS,
-    bump_deferred_render_epoch, get_cached_diagram,
+    bump_deferred_render_epoch, clear_layout_cache, get_cached_diagram,
+    get_cached_diagram_in_memory, get_cached_diagram_prefer_width, layout_cache_usage,
 };
-#[cfg(test)]
-use cache_render::{
-    cached_width_satisfies, calculate_render_size, estimate_diagram_size, parse_cache_filename,
-    retarget_svg_for_png,
-};
-#[cfg(test)]
-use content_render::image_widget_placeholder;
-#[cfg(test)]
-use runtime::{PickerInitMode, infer_protocol_from_env, picker_init_mode_from_probe_env};
 use viewport_render::clear_image_area;
-#[cfg(test)]
-use viewport_render::{ensure_kitty_viewport_state, render_kitty_virtual_viewport};
-#[cfg(test)]
-use widget_render::set_cell_if_visible;
 use widget_render::{BORDER_WIDTH, draw_left_border, render_stateful_image_safe};
 
-/// Render Mermaid source images a bit denser than the immediate terminal-pixel
-/// target so the terminal image protocol scales down from a sharper PNG.
-/// This especially helps small text remain legible in the pinned side pane.
-const RENDER_SUPERSAMPLE: f64 = 1.5;
+#[cfg(feature = "renderer")]
+#[derive(Debug, Clone, Copy)]
+struct MeasuredSvgDimensions {
+    width: f32,
+    height: f32,
+    viewbox_width: f32,
+    viewbox_height: f32,
+}
+
+#[cfg(all(
+    feature = "renderer",
+    not(all(feature = "mmdr-size-api", mmdr_size_api_available))
+))]
+fn measure_svg_dimensions_from_svg(
+    svg_source: &str,
+    output_dimensions: Option<(f32, f32)>,
+) -> MeasuredSvgDimensions {
+    let root_tag = svg_source
+        .find("<svg")
+        .and_then(|start| {
+            let end = svg_source[start..].find('>')? + start;
+            Some(&svg_source[start..=end])
+        })
+        .unwrap_or("");
+
+    let (viewbox_width, viewbox_height) = svg::parse_svg_viewbox_size(root_tag)
+        .or_else(|| svg::parse_svg_explicit_size(root_tag))
+        .unwrap_or((DEFAULT_RENDER_WIDTH as f32, DEFAULT_RENDER_HEIGHT as f32));
+
+    let (width, height) = if let Some((target_width, target_height)) = output_dimensions {
+        let target_width = target_width.max(1.0);
+        let target_height = target_height.max(1.0);
+        let scale = (target_width / viewbox_width.max(1.0))
+            .min(target_height / viewbox_height.max(1.0))
+            .max(0.0001);
+        (
+            (viewbox_width * scale).max(1.0),
+            (viewbox_height * scale).max(1.0),
+        )
+    } else {
+        svg::parse_svg_explicit_size(root_tag).unwrap_or((viewbox_width, viewbox_height))
+    };
+
+    MeasuredSvgDimensions {
+        width,
+        height,
+        viewbox_width,
+        viewbox_height,
+    }
+}
+
+#[cfg(all(
+    feature = "renderer",
+    not(all(feature = "mmdr-size-api", mmdr_size_api_available))
+))]
+fn render_svg_for_png(
+    layout: &Layout,
+    theme: &Theme,
+    layout_config: &LayoutConfig,
+    output_dimensions: Option<(f32, f32)>,
+) -> (String, MeasuredSvgDimensions) {
+    let svg_source = render_svg(layout, theme, layout_config);
+    let dimensions = measure_svg_dimensions_from_svg(&svg_source, output_dimensions);
+    let svg = if let Some((target_width, target_height)) = output_dimensions {
+        svg::retarget_svg_for_png(&svg_source, target_width as f64, target_height as f64)
+    } else {
+        svg_source
+    };
+    (svg, dimensions)
+}
+
+#[cfg(all(
+    feature = "renderer",
+    feature = "mmdr-size-api",
+    mmdr_size_api_available
+))]
+fn render_svg_for_png(
+    layout: &Layout,
+    theme: &Theme,
+    layout_config: &LayoutConfig,
+    output_dimensions: Option<(f32, f32)>,
+) -> (String, MeasuredSvgDimensions) {
+    // Measure the natural (content-hugging) canvas first, then fit it into the
+    // requested target box while preserving aspect ratio. Forcing the raw
+    // target dimensions letterboxes wide diagrams inside the ~4:3 request box:
+    // the PNG (and therefore the transcript placeholder) reserves huge
+    // transparent bands above/below the ink. This mirrors the legacy
+    // `retarget_svg_for_png` fit semantics.
+    let natural = mmdr_measure_svg_dimensions(layout, layout_config, None);
+    let fitted = output_dimensions.map(|(target_width, target_height)| {
+        let target_width = target_width.max(1.0);
+        let target_height = target_height.max(1.0);
+        let natural_width = natural.width.max(1.0);
+        let natural_height = natural.height.max(1.0);
+        let scale = (target_width / natural_width)
+            .min(target_height / natural_height)
+            .max(0.0001);
+        (
+            (natural_width * scale).max(1.0),
+            (natural_height * scale).max(1.0),
+        )
+    });
+    let dimensions = mmdr_measure_svg_dimensions(layout, layout_config, fitted);
+    let svg = mmdr_render_svg_with_dimensions(layout, theme, layout_config, fitted);
+    (
+        svg,
+        MeasuredSvgDimensions {
+            width: dimensions.width,
+            height: dimensions.height,
+            viewbox_width: dimensions.viewbox_width,
+            viewbox_height: dimensions.viewbox_height,
+        },
+    )
+}
+
+fn render_size_backend() -> &'static str {
+    if cfg!(all(feature = "mmdr-size-api", mmdr_size_api_available)) {
+        "mmdr-size-api"
+    } else {
+        "svg-retarget-fallback"
+    }
+}
+
+/// Render Mermaid source images slightly denser than the immediate terminal-pixel
+/// target so the terminal image protocol scales down from a sharper PNG without
+/// making SVG-to-PNG rasterization dominate interactive frames.
+const RENDER_SUPERSAMPLE: f64 = 1.1;
 const DEFAULT_RENDER_WIDTH: u32 = 2400;
 const DEFAULT_RENDER_HEIGHT: u32 = 1800;
 const DEFAULT_PICKER_FONT_SIZE: (u16, u16) = (8, 16);
@@ -190,6 +423,9 @@ static VIDEO_EXPORT_MODE: AtomicBool = AtomicBool::new(false);
 /// Initialized once on first use
 static PICKER: OnceLock<Option<Picker>> = OnceLock::new();
 
+/// Whether the current tmux client can parse and retain sixel images itself.
+static TMUX_NATIVE_SIXEL: OnceLock<bool> = OnceLock::new();
+
 /// Track whether cache eviction has run
 static CACHE_EVICTED: OnceLock<()> = OnceLock::new();
 
@@ -202,9 +438,139 @@ static RENDER_CACHE: LazyLock<Mutex<MermaidCache>> =
 /// naturally refreshed on the next redraw.
 static DEFERRED_RENDER_EPOCH: AtomicU64 = AtomicU64::new(1);
 
+/// Mermaid source keyed by the same content hash used by inline image markers.
+/// This lets transcript clicks copy editable Mermaid text instead of PNG pixels.
+static MERMAID_SOURCE_BY_HASH: LazyLock<Mutex<HashMap<u64, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static MERMAID_INLINE_EXPAND_LEVEL: LazyLock<Mutex<HashMap<u64, u8>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static MERMAID_INLINE_EXPAND_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Placeholder `(rows, cols)` for each inline expand level.
+type InlineLevelGeometry = [(u16, u16); 3];
+static MERMAID_INLINE_LEVEL_GEOMETRY: LazyLock<Mutex<HashMap<u64, InlineLevelGeometry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn mermaid_source_for_hash(hash: u64) -> Option<String> {
+    MERMAID_SOURCE_BY_HASH
+        .lock()
+        .ok()
+        .and_then(|sources| sources.get(&hash).cloned())
+}
+
+pub fn set_mermaid_inline_expand_level(hash: u64, level: u8) {
+    if let Ok(mut levels) = MERMAID_INLINE_EXPAND_LEVEL.lock() {
+        let previous = levels.get(&hash).copied().unwrap_or(0);
+        let level = level.min(2);
+        if level == 0 {
+            levels.remove(&hash);
+        } else {
+            levels.insert(hash, level);
+        }
+        if previous != level {
+            MERMAID_INLINE_EXPAND_EPOCH.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+pub fn mermaid_inline_expand_epoch() -> u64 {
+    MERMAID_INLINE_EXPAND_EPOCH.load(Ordering::Relaxed)
+}
+
+pub fn next_distinct_mermaid_inline_level(hash: u64, current: u8) -> u8 {
+    let Some(geometries) = MERMAID_INLINE_LEVEL_GEOMETRY
+        .lock()
+        .ok()
+        .and_then(|all| all.get(&hash).copied())
+    else {
+        return (current + 1) % 3;
+    };
+    let current = current.min(2);
+    for offset in 1..=3 {
+        let candidate = (current + offset) % 3;
+        if geometries[candidate as usize] != geometries[current as usize] {
+            return candidate;
+        }
+    }
+    0
+}
+
+/// Step one distinct inline size in `direction` (positive = larger), stopping
+/// at Fit and Full instead of wrapping. Used by zoom gestures, where wrapping
+/// from Full back to Fit would feel like a jump. Stepping down lands on the
+/// smallest level with that geometry so returning to Fit clears expansion.
+pub fn step_distinct_mermaid_inline_level(hash: u64, current: u8, direction: i8) -> u8 {
+    let current = current.min(2);
+    let geometries = MERMAID_INLINE_LEVEL_GEOMETRY
+        .lock()
+        .ok()
+        .and_then(|all| all.get(&hash).copied());
+    let same = |a: u8, b: u8| geometries.is_some_and(|g| g[a as usize] == g[b as usize]);
+    let mut candidate = current;
+    loop {
+        candidate = match direction.signum() {
+            1 if candidate < 2 => candidate + 1,
+            -1 if candidate > 0 => candidate - 1,
+            _ => return current,
+        };
+        if !same(candidate, current) {
+            break;
+        }
+    }
+    while direction < 0 && candidate > 0 && same(candidate - 1, candidate) {
+        candidate -= 1;
+    }
+    candidate
+}
+
+pub fn register_inline_level_geometries(hash: u64, geometries: [(u16, u16); 3]) {
+    if let Ok(mut all) = MERMAID_INLINE_LEVEL_GEOMETRY.lock() {
+        all.insert(hash, geometries);
+    }
+}
+
+#[cfg(test)]
+#[path = "distinct_level_tests.rs"]
+mod distinct_level_tests;
+
+pub(crate) fn mermaid_inline_expand_level(hash: u64) -> u8 {
+    MERMAID_INLINE_EXPAND_LEVEL
+        .lock()
+        .ok()
+        .and_then(|levels| levels.get(&hash).copied())
+        .unwrap_or(0)
+}
+
+pub(crate) fn remember_mermaid_source(hash: u64, content: &str) {
+    if let Ok(mut sources) = MERMAID_SOURCE_BY_HASH.lock() {
+        if sources.len() >= RENDER_CACHE_MAX && !sources.contains_key(&hash) {
+            sources.clear();
+        }
+        sources.insert(hash, content.to_string());
+    }
+}
+
+/// Count of `path.exists()`/`read_dir` filesystem stat syscalls performed by
+/// the render-cache lookup paths. The inline-image scroll hot path used to pay
+/// one of these per visible (and prefetched) image *per frame*, so this counter
+/// makes that cost observable to the image-scroll benchmark and regression tests.
+static CACHE_STAT_SYSCALLS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn record_cache_stat_syscall() {
+    CACHE_STAT_SYSCALLS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Total filesystem stat syscalls performed by the render-cache lookups so far.
+pub fn cache_stat_syscalls() -> u64 {
+    CACHE_STAT_SYSCALLS.load(Ordering::Relaxed)
+}
+
+type PendingRenderKey = (u64, u32, RenderProfile);
+type PendingRenderMap = HashMap<PendingRenderKey, PendingDeferredRender>;
+
 /// Background mermaid renders currently queued or in flight, keyed by
-/// (content hash, target width).
-static PENDING_RENDER_REQUESTS: LazyLock<Mutex<HashMap<(u64, u32), PendingDeferredRender>>> =
+/// (content hash, target width, render profile).
+static PENDING_RENDER_REQUESTS: LazyLock<Mutex<PendingRenderMap>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Sender for the shared deferred Mermaid render worker.
@@ -217,6 +583,7 @@ static SVG_FONT_DB_PREWARM_STARTED: OnceLock<()> = OnceLock::new();
 /// defense-in-depth, so we keep only one active render at a time. This also
 /// prevents duplicate expensive work when a background streaming render and a
 /// foreground final render race for the same diagram.
+#[cfg(feature = "renderer")]
 static RENDER_WORK_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 /// Reuse a loaded system font database across Mermaid PNG renders.
@@ -232,7 +599,42 @@ static SVG_FONT_DB: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
 /// several MB of RAM (e.g. a 1440×1080 RGBA image ≈ 6 MB, plus protocol
 /// encoding overhead).  Keeping this bounded prevents unbounded memory
 /// growth over long sessions with many diagrams.
-const IMAGE_STATE_MAX: usize = 12;
+///
+/// Sized to comfortably cover the viewport plus the look-ahead prefetch band
+/// (see `ui_inline_image::prefetch`) so scrolling back through a transcript of
+/// inline screenshots reuses warm protocol state instead of re-encoding.
+const IMAGE_STATE_MAX: usize = 24;
+/// Approximate source-pixel budget for `IMAGE_STATE`.
+///
+/// `ratatui-image::StatefulProtocol` retains the original decoded image in
+/// addition to protocol-specific encoded data. A count-only cap therefore lets
+/// a handful of 4K screenshots pin hundreds of MiB. The source-pixel budget is
+/// intentionally conservative; encoded buffers are extra, so keeping decoded
+/// sources below this line keeps the real cache working set bounded too.
+const IMAGE_STATE_MAX_SOURCE_BYTES: usize = 48 * 1024 * 1024;
+
+/// Maximum number of Kitty virtual-placement state entries to keep.
+///
+/// Unlike `IMAGE_STATE` (which holds full decoded+encoded `StatefulProtocol`
+/// data), a steady-state `KittyViewportState` entry is tiny: once its one-shot
+/// `pending_transmit` payload has been drawn it is just metadata (a path, a u32
+/// id, and a few dimensions, ~100 bytes). The terminal itself retains the
+/// transmitted pixels, so keeping the id->geometry mapping warm lets a scroll
+/// back over a long transcript of screenshots re-address the existing image with
+/// unicode placeholders instead of paying a synchronous decode + scale + base64
+/// re-transmit. We therefore size this far larger than `IMAGE_STATE_MAX` so the
+/// scroll working set for a screenshot-heavy session stays warm; the memory cost
+/// of the extra metadata entries is negligible.
+const KITTY_VIEWPORT_STATE_MAX: usize = 256;
+/// Maximum encoded Kitty transmissions retained before their first draw.
+///
+/// A prewarmed state temporarily owns a base64 PNG escape payload. Count-only
+/// eviction is not sufficient because a handful of high-resolution images can
+/// otherwise retain hundreds of MiB while they are still off screen. Once a
+/// state is drawn this drops to zero and only its tiny terminal id metadata
+/// remains. As with the other byte-bounded caches, one oversized newest entry is
+/// retained so a single large image can still make forward progress.
+const KITTY_VIEWPORT_PENDING_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// Image state cache - holds StatefulProtocol for each rendered image
 /// Keyed by content hash; source_path guards prevent stale reuse when
@@ -244,11 +646,55 @@ static IMAGE_STATE: LazyLock<Mutex<ImageStateCache>> =
 static SOURCE_CACHE: LazyLock<Mutex<SourceImageCache>> =
     LazyLock::new(|| Mutex::new(SourceImageCache::new()));
 
+/// Cache images pre-scaled to their inline placeholder geometry. Non-Kitty
+/// protocols cannot re-address a terminal-retained image like Kitty can, but
+/// keeping this bounded decoded source lets scroll-only updates crop the visible
+/// rows without re-decoding or re-scaling the complete screenshot.
+static FITTED_SOURCE_CACHE: LazyLock<Mutex<FittedSourceCache>> =
+    LazyLock::new(|| Mutex::new(FittedSourceCache::new()));
+
 /// Cache Kitty-specific viewport state so scroll-only updates can reuse the
 /// same transmitted image data and adjust placeholders instead of rebuilding a
 /// fresh cropped protocol payload on every tick.
 static KITTY_VIEWPORT_STATE: LazyLock<Mutex<KittyViewportCache>> =
     LazyLock::new(|| Mutex::new(KittyViewportCache::new()));
+
+/// Terminal image ids whose Kitty allocations should be deleted on the next
+/// image draw. Eviction can happen while only cache locks are available, so the
+/// actual escape sequence is deferred until a render buffer is being built.
+static KITTY_PENDING_DELETE_IDS: LazyLock<Mutex<VecDeque<u32>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+/// Monotonic process-local Kitty image id allocator. Folding a 64-bit content
+/// hash into 32 bits allowed unrelated images to alias and overwrite each other.
+static NEXT_KITTY_IMAGE_ID: AtomicU32 = AtomicU32::new(1);
+
+fn queue_kitty_delete(unique_id: u32) {
+    if unique_id == 0 {
+        return;
+    }
+    if let Ok(mut pending) = KITTY_PENDING_DELETE_IDS.lock()
+        && !pending.contains(&unique_id)
+    {
+        pending.push_back(unique_id);
+    }
+}
+
+fn queue_kitty_delete_if_transmitted(state: &KittyViewportState) {
+    // A pending transmit has never reached the terminal, so there is no terminal
+    // allocation to reclaim. Skipping it also keeps the deferred-delete queue
+    // bounded naturally during large offscreen prewarm bursts.
+    if state.pending_transmit.is_none() {
+        queue_kitty_delete(state.unique_id);
+    }
+}
+
+fn take_kitty_delete_ids() -> Vec<u32> {
+    KITTY_PENDING_DELETE_IDS
+        .lock()
+        .map(|mut pending| pending.drain(..).collect())
+        .unwrap_or_default()
+}
 
 /// Last render state for skip-redundant-render optimization
 static LAST_RENDER: LazyLock<Mutex<HashMap<u64, LastRenderState>>> =
@@ -258,6 +704,22 @@ static LAST_RENDER: LazyLock<Mutex<HashMap<u64, LastRenderState>>> =
 static RENDER_ERRORS: LazyLock<Mutex<HashMap<u64, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Cap for the LAST_RENDER / RENDER_ERRORS bookkeeping maps. Entries are tiny,
+/// but both maps are keyed by content hash and previously grew without bound
+/// over a long session. On overflow the map is simply cleared: LAST_RENDER only
+/// powers a skipped-render stat, and a cleared RENDER_ERRORS entry just means
+/// one failed diagram re-renders (and re-fails) once more.
+pub(crate) const RENDER_BOOKKEEPING_MAX: usize = 1024;
+
+/// Insert into a bounded bookkeeping map, clearing it if it would exceed
+/// [`RENDER_BOOKKEEPING_MAX`] distinct keys.
+pub(crate) fn bounded_bookkeeping_insert<V>(map: &mut HashMap<u64, V>, hash: u64, value: V) {
+    if map.len() >= RENDER_BOOKKEEPING_MAX && !map.contains_key(&hash) {
+        map.clear();
+    }
+    map.insert(hash, value);
+}
+
 /// Prevent unbounded growth when a long session contains many unique diagrams.
 const ACTIVE_DIAGRAMS_MAX: usize = 128;
 
@@ -265,6 +727,9 @@ const ACTIVE_DIAGRAMS_MAX: usize = 128;
 struct ImageState {
     protocol: StatefulProtocol,
     source_path: PathBuf,
+    /// Exact bytes retained by the protocol's decoded source image before any
+    /// protocol-specific encoding overhead.
+    source_bytes: usize,
     /// The area this was last rendered to (for change detection)
     last_area: Option<Rect>,
     /// Resize mode locked at creation time (prevents flickering on scroll)
@@ -279,6 +744,7 @@ struct ImageState {
 struct ImageStateCache {
     entries: HashMap<u64, ImageState>,
     order: VecDeque<u64>,
+    total_source_bytes: usize,
 }
 
 impl ImageStateCache {
@@ -286,6 +752,7 @@ impl ImageStateCache {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
+            total_source_bytes: 0,
         }
     }
 
@@ -310,22 +777,35 @@ impl ImageStateCache {
     }
 
     fn insert(&mut self, hash: u64, state: ImageState) {
-        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.entries.entry(hash) {
-            entry.insert(state);
-            self.touch(hash);
-        } else {
-            self.entries.insert(hash, state);
-            self.order.push_back(hash);
-            while self.order.len() > IMAGE_STATE_MAX {
-                if let Some(old) = self.order.pop_front() {
-                    self.entries.remove(&old);
-                }
+        if let Some(old) = self.entries.remove(&hash) {
+            self.total_source_bytes = self.total_source_bytes.saturating_sub(old.source_bytes);
+            if let Some(pos) = self.order.iter().position(|h| *h == hash) {
+                self.order.remove(pos);
+            }
+        }
+        self.total_source_bytes = self.total_source_bytes.saturating_add(state.source_bytes);
+        self.entries.insert(hash, state);
+        self.order.push_back(hash);
+        // Keep one oversized image rather than immediately evicting the state
+        // that the caller is about to draw and entering a decode/rebuild loop.
+        while (self.order.len() > IMAGE_STATE_MAX
+            || self.total_source_bytes > IMAGE_STATE_MAX_SOURCE_BYTES)
+            && self.order.len() > 1
+        {
+            if let Some(old) = self.order.pop_front()
+                && let Some(old_state) = self.entries.remove(&old)
+            {
+                self.total_source_bytes = self
+                    .total_source_bytes
+                    .saturating_sub(old_state.source_bytes);
             }
         }
     }
 
     fn remove(&mut self, hash: &u64) {
-        self.entries.remove(hash);
+        if let Some(old) = self.entries.remove(hash) {
+            self.total_source_bytes = self.total_source_bytes.saturating_sub(old.source_bytes);
+        }
         if let Some(pos) = self.order.iter().position(|h| h == hash) {
             self.order.remove(pos);
         }
@@ -334,6 +814,7 @@ impl ImageStateCache {
     fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
+        self.total_source_bytes = 0;
     }
 
     fn iter(&self) -> impl Iterator<Item = (&u64, &ImageState)> {
@@ -341,7 +822,7 @@ impl ImageStateCache {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ViewportState {
     scroll_x_px: u32,
     scroll_y_px: u32,
@@ -356,19 +837,56 @@ enum ResizeMode {
     Scale,
     Crop,
     Viewport,
+    FitViewport,
 }
 
-/// Cache decoded source images for fast viewport cropping
-const SOURCE_CACHE_MAX: usize = 8;
+/// Cache decoded source images for fast viewport cropping.
+///
+/// Sized to cover the viewport plus the inline-image look-ahead prefetch band
+/// so scrolling back over recently seen screenshots reuses the decoded pixels
+/// instead of re-opening and re-decoding the cached PNG from disk.
+const SOURCE_CACHE_MAX: usize = 16;
+/// Exact decoded-byte budget for source images used by viewport and fit paths.
+/// Count-only bounding is unsafe for heterogeneous images: sixteen 4K RGBA
+/// screenshots are already roughly 500 MiB before allocator overhead.
+const SOURCE_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
+
+/// Pre-scaled sources are normally much smaller than their originals because
+/// they are bounded by the inline placeholder. Keep a modest working set for
+/// back-scrolling while preventing terminal resizes from accumulating variants.
+const FITTED_SOURCE_CACHE_MAX: usize = 16;
+const FITTED_SOURCE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 struct SourceImageEntry {
     path: PathBuf,
     image: Arc<DynamicImage>,
+    decoded_bytes: usize,
 }
 
 struct SourceImageCache {
     order: VecDeque<u64>,
     entries: HashMap<u64, SourceImageEntry>,
+    total_decoded_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FittedSourceKey {
+    hash: u64,
+    target_cols: u16,
+    target_rows: u16,
+    font_size: (u16, u16),
+}
+
+struct FittedSourceEntry {
+    source_path: PathBuf,
+    image: Arc<DynamicImage>,
+    decoded_bytes: usize,
+}
+
+struct FittedSourceCache {
+    order: VecDeque<FittedSourceKey>,
+    entries: HashMap<FittedSourceKey, FittedSourceEntry>,
+    total_decoded_bytes: usize,
 }
 
 struct KittyViewportState {
@@ -378,27 +896,49 @@ struct KittyViewportState {
     unique_id: u32,
     full_cols: u16,
     full_rows: u16,
+    pixel_size: (u32, u32),
     pending_transmit: Option<String>,
+    /// Exact bytes currently held by `pending_transmit`. Stored explicitly so
+    /// cache accounting remains cheap and tests can exercise budget eviction
+    /// without allocating multi-megabyte strings.
+    pending_transmit_bytes: usize,
+    /// `Some((cols, rows))` when this entry was built by the inline fit path
+    /// (image pre-scaled to fit a placeholder region); `None` for the zoomable
+    /// diagram viewport path. Keeps the two users of this cache from
+    /// mistaking each other's transmitted pixels.
+    fit_target: Option<(u16, u16)>,
 }
 
 struct KittyViewportCache {
     entries: HashMap<u64, KittyViewportState>,
-    order: VecDeque<u64>,
+    /// Monotonic recency stamps make the per-frame hit path O(1). Finding the
+    /// oldest entry is O(n) only during insertion/eviction, where PNG scaling
+    /// and encoding dominate and the cache is capped at 256 entries.
+    recency: HashMap<u64, u64>,
+    clock: u64,
+    total_pending_transmit_bytes: usize,
 }
 
 impl KittyViewportCache {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
-            order: VecDeque::new(),
+            recency: HashMap::new(),
+            clock: 0,
+            total_pending_transmit_bytes: 0,
         }
     }
 
     fn touch(&mut self, hash: u64) {
-        if let Some(pos) = self.order.iter().position(|h| *h == hash) {
-            self.order.remove(pos);
-        }
-        self.order.push_back(hash);
+        self.clock = self.clock.saturating_add(1);
+        self.recency.insert(hash, self.clock);
+    }
+
+    fn oldest_hash(&self) -> Option<u64> {
+        self.recency
+            .iter()
+            .min_by_key(|(_, stamp)| *stamp)
+            .map(|(hash, _)| *hash)
     }
 
     fn get_mut(&mut self, hash: u64) -> Option<&mut KittyViewportState> {
@@ -411,30 +951,83 @@ impl KittyViewportCache {
     }
 
     fn insert(&mut self, hash: u64, state: KittyViewportState) {
+        let pending_bytes = state.pending_transmit_bytes;
         if let std::collections::hash_map::Entry::Occupied(mut entry) = self.entries.entry(hash) {
-            entry.insert(state);
+            let old = entry.insert(state);
+            self.total_pending_transmit_bytes = self
+                .total_pending_transmit_bytes
+                .saturating_sub(old.pending_transmit_bytes)
+                .saturating_add(pending_bytes);
+            if entry.get().unique_id != old.unique_id {
+                queue_kitty_delete_if_transmitted(&old);
+            }
             self.touch(hash);
         } else {
             self.entries.insert(hash, state);
-            self.order.push_back(hash);
-            while self.order.len() > IMAGE_STATE_MAX {
-                if let Some(old) = self.order.pop_front() {
-                    self.entries.remove(&old);
-                }
+            self.total_pending_transmit_bytes = self
+                .total_pending_transmit_bytes
+                .saturating_add(pending_bytes);
+            self.touch(hash);
+        }
+        while (self.entries.len() > KITTY_VIEWPORT_STATE_MAX
+            || self.total_pending_transmit_bytes > KITTY_VIEWPORT_PENDING_MAX_BYTES)
+            && self.entries.len() > 1
+        {
+            if let Some(old) = self.oldest_hash()
+                && let Some(old_state) = self.entries.remove(&old)
+            {
+                self.recency.remove(&old);
+                self.total_pending_transmit_bytes = self
+                    .total_pending_transmit_bytes
+                    .saturating_sub(old_state.pending_transmit_bytes);
+                queue_kitty_delete_if_transmitted(&old_state);
             }
         }
     }
 
+    fn take_pending_transmit(&mut self, hash: u64) -> Option<(u32, Option<String>)> {
+        let state = self.get_mut(hash)?;
+        let unique_id = state.unique_id;
+        let pending = state.pending_transmit.take();
+        let pending_bytes = std::mem::take(&mut state.pending_transmit_bytes);
+        self.total_pending_transmit_bytes = self
+            .total_pending_transmit_bytes
+            .saturating_sub(pending_bytes);
+        Some((unique_id, pending))
+    }
+
+    #[cfg(feature = "renderer")]
     fn remove(&mut self, hash: &u64) {
-        self.entries.remove(hash);
-        if let Some(pos) = self.order.iter().position(|h| h == hash) {
-            self.order.remove(pos);
+        let variants = if runtime::use_classic_kitty() {
+            self.entries
+                .iter()
+                .filter_map(|(key, state)| {
+                    (kitty_classic::state_hash(*hash, state.fit_target, state.font_size) == *key)
+                        .then_some(*key)
+                })
+                .collect::<Vec<_>>()
+        } else {
+            vec![*hash]
+        };
+        for hash in variants {
+            if let Some(state) = self.entries.remove(&hash) {
+                self.total_pending_transmit_bytes = self
+                    .total_pending_transmit_bytes
+                    .saturating_sub(state.pending_transmit_bytes);
+                queue_kitty_delete_if_transmitted(&state);
+            }
+            self.recency.remove(&hash);
         }
     }
 
     fn clear(&mut self) {
+        for state in self.entries.values() {
+            queue_kitty_delete_if_transmitted(state);
+        }
         self.entries.clear();
-        self.order.clear();
+        self.recency.clear();
+        self.clock = 0;
+        self.total_pending_transmit_bytes = 0;
     }
 }
 
@@ -443,6 +1036,7 @@ impl SourceImageCache {
         Self {
             order: VecDeque::new(),
             entries: HashMap::new(),
+            total_decoded_bytes: 0,
         }
     }
 
@@ -469,28 +1063,175 @@ impl SourceImageCache {
     }
 
     fn insert(&mut self, hash: u64, path: PathBuf, image: DynamicImage) -> Arc<DynamicImage> {
+        let decoded_bytes = image.as_bytes().len();
+        self.insert_with_decoded_bytes(hash, path, image, decoded_bytes)
+    }
+
+    fn insert_with_decoded_bytes(
+        &mut self,
+        hash: u64,
+        path: PathBuf,
+        image: DynamicImage,
+        decoded_bytes: usize,
+    ) -> Arc<DynamicImage> {
+        self.remove(hash);
         let arc = Arc::new(image);
+        self.total_decoded_bytes = self.total_decoded_bytes.saturating_add(decoded_bytes);
         self.entries.insert(
             hash,
             SourceImageEntry {
                 path,
                 image: arc.clone(),
+                decoded_bytes,
             },
         );
         self.touch(hash);
-        while self.order.len() > SOURCE_CACHE_MAX {
-            if let Some(old) = self.order.pop_front() {
-                self.entries.remove(&old);
+        // Preserve one oversized source so a single large image can still draw
+        // without thrashing between decode and immediate eviction.
+        while (self.order.len() > SOURCE_CACHE_MAX
+            || self.total_decoded_bytes > SOURCE_CACHE_MAX_BYTES)
+            && self.order.len() > 1
+        {
+            if let Some(old) = self.order.pop_front()
+                && let Some(old_entry) = self.entries.remove(&old)
+            {
+                self.total_decoded_bytes = self
+                    .total_decoded_bytes
+                    .saturating_sub(old_entry.decoded_bytes);
             }
         }
         arc
     }
 
     fn remove(&mut self, hash: u64) {
-        self.entries.remove(&hash);
+        if let Some(old) = self.entries.remove(&hash) {
+            self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(old.decoded_bytes);
+        }
         if let Some(pos) = self.order.iter().position(|h| *h == hash) {
             self.order.remove(pos);
         }
+    }
+
+    fn remove_if_path(&mut self, hash: u64, expected_path: &Path) {
+        if self
+            .entries
+            .get(&hash)
+            .is_some_and(|entry| entry.path == expected_path)
+        {
+            self.remove(hash);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_decoded_bytes = 0;
+    }
+}
+
+impl FittedSourceCache {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+            total_decoded_bytes: 0,
+        }
+    }
+
+    fn touch(&mut self, key: FittedSourceKey) {
+        if let Some(pos) = self.order.iter().position(|entry| *entry == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key);
+    }
+
+    fn get(&mut self, key: FittedSourceKey, source_path: &Path) -> Option<Arc<DynamicImage>> {
+        let image = match self.entries.get(&key) {
+            Some(entry) if entry.source_path == source_path => Some(entry.image.clone()),
+            Some(_) => {
+                self.remove_key(key);
+                None
+            }
+            None => None,
+        };
+        if image.is_some() {
+            self.touch(key);
+        }
+        image
+    }
+
+    fn insert(
+        &mut self,
+        key: FittedSourceKey,
+        source_path: PathBuf,
+        image: DynamicImage,
+    ) -> Arc<DynamicImage> {
+        let decoded_bytes = image.as_bytes().len();
+        self.insert_with_decoded_bytes(key, source_path, image, decoded_bytes)
+    }
+
+    fn insert_with_decoded_bytes(
+        &mut self,
+        key: FittedSourceKey,
+        source_path: PathBuf,
+        image: DynamicImage,
+        decoded_bytes: usize,
+    ) -> Arc<DynamicImage> {
+        // Only one placeholder geometry per image is useful after a resize. Drop
+        // older variants immediately rather than waiting for global LRU pressure.
+        self.remove_hash(key.hash);
+        let image = Arc::new(image);
+        self.total_decoded_bytes = self.total_decoded_bytes.saturating_add(decoded_bytes);
+        self.entries.insert(
+            key,
+            FittedSourceEntry {
+                source_path,
+                image: image.clone(),
+                decoded_bytes,
+            },
+        );
+        self.order.push_back(key);
+        // Preserve one oversized fitted source so the image remains drawable
+        // instead of cycling through scale -> immediate eviction on every frame.
+        while (self.order.len() > FITTED_SOURCE_CACHE_MAX
+            || self.total_decoded_bytes > FITTED_SOURCE_CACHE_MAX_BYTES)
+            && self.order.len() > 1
+        {
+            if let Some(old) = self.order.pop_front()
+                && let Some(entry) = self.entries.remove(&old)
+            {
+                self.total_decoded_bytes =
+                    self.total_decoded_bytes.saturating_sub(entry.decoded_bytes);
+            }
+        }
+        image
+    }
+
+    fn remove_key(&mut self, key: FittedSourceKey) {
+        if let Some(entry) = self.entries.remove(&key) {
+            self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(entry.decoded_bytes);
+        }
+        if let Some(pos) = self.order.iter().position(|entry| *entry == key) {
+            self.order.remove(pos);
+        }
+    }
+
+    fn remove_hash(&mut self, hash: u64) {
+        let keys: Vec<_> = self
+            .entries
+            .keys()
+            .filter(|key| key.hash == hash)
+            .copied()
+            .collect();
+        for key in keys {
+            self.remove_key(key);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_decoded_bytes = 0;
     }
 }
 
@@ -508,8 +1249,14 @@ pub struct MermaidDebugStats {
     pub total_requests: u64,
     pub cache_hits: u64,
     pub cache_misses: u64,
+    /// Layout-tier cache hits: the PNG cache missed but the computed layout
+    /// was reused, so only SVG+PNG rasterization ran (no parse/compute_layout).
+    pub layout_cache_hits: u64,
+    /// Layout-tier cache misses: full parse + compute_layout executed.
+    pub layout_cache_misses: u64,
     pub deferred_enqueued: u64,
     pub deferred_deduped: u64,
+    pub deferred_superseded: u64,
     pub deferred_worker_renders: u64,
     pub deferred_worker_skips: u64,
     pub deferred_epoch_bumps: u64,
@@ -537,12 +1284,22 @@ pub struct MermaidDebugStats {
     pub cache_entries: usize,
     pub cache_dir: Option<String>,
     pub protocol: Option<String>,
+    pub render_size_backend: &'static str,
     pub last_png_width: Option<u32>,
     pub last_png_height: Option<u32>,
+    pub last_measured_width: Option<u32>,
+    pub last_measured_height: Option<u32>,
+    pub last_viewbox_width: Option<u32>,
+    pub last_viewbox_height: Option<u32>,
     pub last_target_width: Option<u32>,
     pub last_target_height: Option<u32>,
     pub deferred_pending: usize,
     pub deferred_epoch: u64,
+    /// Layout-tier cache resident entries (see `layout_cache_hits`).
+    pub layout_cache_entries: usize,
+    pub layout_cache_limit: usize,
+    /// Approximate resident bytes held by cached layouts.
+    pub layout_cache_approx_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -553,24 +1310,32 @@ struct MermaidDebugState {
 static MERMAID_DEBUG: LazyLock<Mutex<MermaidDebugState>> =
     LazyLock::new(|| Mutex::new(MermaidDebugState::default()));
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct PendingDeferredRender {
     register_active: bool,
+    terminal_width: Option<u16>,
+    content: String,
+    stream_scope: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
 struct DeferredRenderTask {
     content: String,
     terminal_width: Option<u16>,
-    render_key: (u64, u32),
+    render_key: (u64, u32, RenderProfile),
 }
 
+#[cfg(feature = "renderer")]
 #[derive(Debug, Clone, Copy, Default)]
 struct RenderStageBreakdown {
     parse_ms: f32,
     layout_ms: f32,
     svg_ms: f32,
     png_ms: f32,
+    measured_width: u32,
+    measured_height: u32,
+    viewbox_width: u32,
+    viewbox_height: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -597,13 +1362,28 @@ pub struct MermaidMemoryProfile {
     /// Number of image protocol states currently cached.
     pub image_state_entries: usize,
     pub image_state_limit: usize,
+    /// Maximum decoded source bytes retained by image protocol states.
+    pub image_state_source_limit_bytes: usize,
     /// Lower-bound estimate for image protocol buffers (derived from source PNG dimensions).
     pub image_state_protocol_min_estimate_bytes: u64,
     /// Number of decoded source images cached for viewport panning.
     pub source_cache_entries: usize,
     pub source_cache_limit: usize,
+    /// Maximum exact decoded bytes retained by the source-image cache.
+    pub source_cache_limit_bytes: usize,
     /// Estimated decoded source image bytes (RGBA estimate).
     pub source_cache_decoded_estimate_bytes: u64,
+    /// Number of non-Kitty sources pre-scaled to inline placeholder geometry.
+    pub fitted_source_cache_entries: usize,
+    pub fitted_source_cache_limit: usize,
+    pub fitted_source_cache_limit_bytes: usize,
+    /// Exact decoded bytes held by pre-scaled non-Kitty sources.
+    pub fitted_source_cache_decoded_bytes: u64,
+    /// Kitty virtual-placement states and exact not-yet-drawn transmit bytes.
+    pub kitty_viewport_state_entries: usize,
+    pub kitty_viewport_state_limit: usize,
+    pub kitty_pending_transmit_bytes: u64,
+    pub kitty_pending_transmit_limit_bytes: usize,
     /// Number of active diagrams in the pinned-diagram list.
     pub active_diagrams: usize,
     pub active_diagrams_limit: usize,
@@ -614,6 +1394,11 @@ pub struct MermaidMemoryProfile {
     pub cache_disk_max_age_secs: u64,
     /// Mermaid-specific working set estimate (cache metadata + protocol floor + decoded source).
     pub mermaid_working_set_estimate_bytes: u64,
+    /// Number of computed layouts cached in the layout tier.
+    pub layout_cache_entries: usize,
+    pub layout_cache_limit: usize,
+    /// Approximate resident bytes held by cached layouts (nodes+edges+labels walk).
+    pub layout_cache_approx_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -652,6 +1437,43 @@ pub struct MermaidFlickerBenchmark {
     pub fit_protocol_rebuild_rate: f64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ImageScrollBenchmark {
+    /// Protocol the benchmark ran against (e.g. "Kitty").
+    pub protocol: Option<String>,
+    /// Number of distinct inline images in the simulated transcript.
+    pub images: usize,
+    /// Number of simulated scroll frames.
+    pub frames: usize,
+    /// Images visible per frame (drives the per-frame draw cost).
+    pub visible_per_frame: usize,
+    /// Per-frame UI-thread wall time across the scroll (ms).
+    pub frame_timing: MermaidTimingSummary,
+    /// Filesystem stat syscalls performed by render-cache lookups during the
+    /// scroll (the cost this benchmark was built to catch). Steady-state
+    /// scrolling should approach zero.
+    pub cache_stat_syscalls: u64,
+    /// Stat syscalls per rendered frame (cache_stat_syscalls / frames).
+    pub cache_stat_syscalls_per_frame: f64,
+    /// Frames where a visible image was not yet warm, so the UI thread skipped
+    /// the draw and scheduled an off-thread prewarm (the "blank then pop" hitch
+    /// the look-ahead prefetch is meant to eliminate).
+    pub visible_draw_skips: u64,
+    /// Kitty fit-state rebuilds during the scroll (decode + scale + transmit).
+    /// Steady-state re-scrolling within the cache working set should be zero.
+    pub fit_protocol_rebuilds: u64,
+    /// Cheap fit-state reuse hits during the scroll.
+    pub fit_state_reuse_hits: u64,
+    /// Exact decoded source bytes retained by cached protocol states.
+    pub retained_image_state_source_bytes: u64,
+    /// Exact decoded bytes retained by full source images after the benchmark.
+    pub retained_source_cache_decoded_bytes: u64,
+    /// Exact decoded bytes retained by pre-scaled non-Kitty sources.
+    pub retained_fitted_source_decoded_bytes: u64,
+    /// Lower-bound total for Mermaid/image-owned memory after the benchmark.
+    pub retained_working_set_estimate_bytes: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct MermaidDebugStatsDelta {
     pub image_state_hits: u64,
@@ -664,444 +1486,15 @@ pub struct MermaidDebugStatsDelta {
     pub clear_operations: u64,
 }
 
-pub fn debug_stats() -> MermaidDebugStats {
-    debug_support::debug_stats()
-}
+mod debug;
 
-pub fn reset_debug_stats() {
-    debug_support::reset_debug_stats()
-}
+pub use debug::{
+    ImageStateInfo, ScrollFrameInfo, ScrollTestResult, TestRenderResult, clear_cache, debug_cache,
+    debug_flicker_benchmark, debug_image_scroll_benchmark, debug_image_state,
+    debug_memory_benchmark, debug_memory_profile, debug_render, debug_stats, debug_stats_json,
+    debug_test_render, debug_test_resize_stability, debug_test_scroll, reset_debug_stats,
+};
 
-pub fn debug_stats_json() -> Option<serde_json::Value> {
-    debug_support::debug_stats_json()
-}
-
-pub fn debug_cache() -> Vec<MermaidCacheEntry> {
-    debug_support::debug_cache()
-}
-
-pub fn debug_memory_profile() -> MermaidMemoryProfile {
-    debug_support::debug_memory_profile()
-}
-
-pub fn debug_memory_benchmark(iterations: usize) -> MermaidMemoryBenchmark {
-    debug_support::debug_memory_benchmark(iterations)
-}
-
-pub fn debug_flicker_benchmark(steps: usize) -> MermaidFlickerBenchmark {
-    debug_support::debug_flicker_benchmark(steps)
-}
-
-#[cfg(test)]
-fn parse_proc_status_value_bytes(status: &str, key: &str) -> Option<u64> {
-    debug_support::parse_proc_status_value_bytes(status, key)
-}
-
-pub fn clear_cache() -> Result<(), String> {
-    let cache_dir = if let Ok(cache) = RENDER_CACHE.lock() {
-        cache.cache_dir.clone()
-    } else {
-        std::env::temp_dir()
-    };
-
-    // Clear in-memory caches
-    if let Ok(mut cache) = RENDER_CACHE.lock() {
-        cache.entries.clear();
-        cache.order.clear();
-    }
-    if let Ok(mut state) = IMAGE_STATE.lock() {
-        state.clear();
-    }
-    if let Ok(mut source) = SOURCE_CACHE.lock() {
-        source.entries.clear();
-        source.order.clear();
-    }
-    if let Ok(mut kitty) = KITTY_VIEWPORT_STATE.lock() {
-        kitty.clear();
-    }
-    if let Ok(mut last) = LAST_RENDER.lock() {
-        last.clear();
-    }
-    clear_active_diagrams();
-    if let Ok(mut pending) = PENDING_RENDER_REQUESTS.lock() {
-        pending.clear();
-    }
-    if let Ok(mut errors) = RENDER_ERRORS.lock() {
-        errors.clear();
-    }
-    bump_deferred_render_epoch();
-    clear_streaming_preview_diagram();
-
-    // Remove cached files on disk
-    let entries = fs::read_dir(&cache_dir).map_err(|e| e.to_string())?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) == Some("png") {
-            let _ = fs::remove_file(path);
-        }
-    }
-    Ok(())
-}
-
-/// Debug info for a single image's state
-#[derive(Debug, Clone, Serialize)]
-pub struct ImageStateInfo {
-    pub hash: String,
-    pub resize_mode: String,
-    pub last_area: Option<String>,
-    pub last_viewport: Option<String>,
-}
-
-/// Get detailed state info for all cached images
-pub fn debug_image_state() -> Vec<ImageStateInfo> {
-    if let Ok(state) = IMAGE_STATE.lock() {
-        state
-            .iter()
-            .map(|(hash, img_state)| ImageStateInfo {
-                hash: format!("{:016x}", hash),
-                resize_mode: match img_state.resize_mode {
-                    ResizeMode::Fit => "Fit".to_string(),
-                    ResizeMode::Scale => "Scale".to_string(),
-                    ResizeMode::Crop => "Crop".to_string(),
-                    ResizeMode::Viewport => "Viewport".to_string(),
-                },
-                last_area: img_state
-                    .last_area
-                    .map(|r| format!("{}x{}+{}+{}", r.width, r.height, r.x, r.y)),
-                last_viewport: img_state.last_viewport.map(|v| {
-                    format!(
-                        "scroll={}x{}, view={}x{}",
-                        v.scroll_x_px, v.scroll_y_px, v.view_w_px, v.view_h_px
-                    )
-                }),
-            })
-            .collect()
-    } else {
-        Vec::new()
-    }
-}
-
-/// Result of a test render
-#[derive(Debug, Clone, Serialize)]
-pub struct TestRenderResult {
-    pub success: bool,
-    pub hash: Option<String>,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    pub path: Option<String>,
-    pub error: Option<String>,
-    pub render_ms: Option<f32>,
-    pub resize_mode: Option<String>,
-    pub protocol: Option<String>,
-}
-
-/// Render a test diagram and return detailed results (for autonomous testing)
-pub fn debug_test_render() -> TestRenderResult {
-    let test_content = r#"flowchart LR
-    A[Start] --> B{Decision}
-    B -->|Yes| C[Action 1]
-    B -->|No| D[Action 2]
-    C --> E[End]
-    D --> E"#;
-
-    debug_render(test_content)
-}
-
-/// Render arbitrary mermaid content and return detailed results
-pub fn debug_render(content: &str) -> TestRenderResult {
-    let start = Instant::now();
-    let result = render_mermaid_sized(content, Some(80)); // Use 80 cols as test width
-
-    let render_ms = start.elapsed().as_secs_f32() * 1000.0;
-    let protocol = protocol_type().map(|p| format!("{:?}", p));
-
-    match result {
-        RenderResult::Image {
-            hash,
-            path,
-            width,
-            height,
-        } => {
-            // Check what resize mode was assigned
-            let resize_mode = if let Ok(state) = IMAGE_STATE.lock() {
-                state.get(&hash).map(|s| match s.resize_mode {
-                    ResizeMode::Fit => "Fit".to_string(),
-                    ResizeMode::Scale => "Scale".to_string(),
-                    ResizeMode::Crop => "Crop".to_string(),
-                    ResizeMode::Viewport => "Viewport".to_string(),
-                })
-            } else {
-                None
-            };
-
-            TestRenderResult {
-                success: true,
-                hash: Some(format!("{:016x}", hash)),
-                width: Some(width),
-                height: Some(height),
-                path: Some(path.to_string_lossy().to_string()),
-                error: None,
-                render_ms: Some(render_ms),
-                resize_mode,
-                protocol,
-            }
-        }
-        RenderResult::Error(msg) => TestRenderResult {
-            success: false,
-            hash: None,
-            width: None,
-            height: None,
-            path: None,
-            error: Some(msg),
-            render_ms: Some(render_ms),
-            resize_mode: None,
-            protocol,
-        },
-    }
-}
-
-/// Simulate multiple renders at different areas to test resize mode stability
-/// Returns true if resize mode stayed consistent across all renders
-pub fn debug_test_resize_stability(hash: u64) -> serde_json::Value {
-    let areas = [
-        Rect {
-            x: 0,
-            y: 0,
-            width: 80,
-            height: 24,
-        },
-        Rect {
-            x: 0,
-            y: 0,
-            width: 120,
-            height: 40,
-        },
-        Rect {
-            x: 0,
-            y: 0,
-            width: 60,
-            height: 20,
-        },
-        Rect {
-            x: 10,
-            y: 5,
-            width: 80,
-            height: 24,
-        },
-    ];
-
-    let mut results: Vec<serde_json::Value> = Vec::new();
-    let mut modes: Vec<String> = Vec::new();
-
-    for area in &areas {
-        // Check current resize mode for this hash
-        let mode = if let Ok(state) = IMAGE_STATE.lock() {
-            state.get(&hash).map(|s| match s.resize_mode {
-                ResizeMode::Fit => "Fit",
-                ResizeMode::Scale => "Scale",
-                ResizeMode::Crop => "Crop",
-                ResizeMode::Viewport => "Viewport",
-            })
-        } else {
-            None
-        };
-
-        if let Some(m) = mode {
-            modes.push(m.to_string());
-            results.push(serde_json::json!({
-                "area": format!("{}x{}+{}+{}", area.width, area.height, area.x, area.y),
-                "resize_mode": m,
-            }));
-        }
-    }
-
-    let all_same = modes.windows(2).all(|w| w[0] == w[1]);
-
-    serde_json::json!({
-        "hash": format!("{:016x}", hash),
-        "stable": all_same,
-        "modes_observed": modes,
-        "details": results,
-    })
-}
-
-/// Scroll simulation test result
-#[derive(Debug, Clone, Serialize)]
-pub struct ScrollTestResult {
-    pub hash: String,
-    pub frames_rendered: usize,
-    pub resize_mode_changes: usize,
-    pub skipped_renders: u64,
-    pub render_calls: Vec<ScrollFrameInfo>,
-    pub stable: bool,
-    pub border_rendered: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ScrollFrameInfo {
-    pub frame: usize,
-    pub y_offset: i32,
-    pub visible_rows: u16,
-    pub rendered: bool,
-    pub resize_mode: Option<String>,
-}
-
-/// Simulate scrolling behavior by rendering an image at different y-offsets
-/// This tests:
-/// 1. Resize mode stability during scroll
-/// 2. Border rendering consistency
-/// 3. Skip-redundant-render optimization
-/// 4. Clearing when scrolled off-screen
-pub fn debug_test_scroll(content: Option<&str>) -> ScrollTestResult {
-    // First, render a test diagram
-    let test_content = content.unwrap_or(
-        r#"flowchart TD
-    A[Start] --> B{Decision}
-    B -->|Yes| C[Process 1]
-    B -->|No| D[Process 2]
-    C --> E[Merge]
-    D --> E
-    E --> F[End]"#,
-    );
-
-    let render_result = render_mermaid_sized(test_content, Some(80));
-    let hash = match render_result {
-        RenderResult::Image { hash, .. } => hash,
-        RenderResult::Error(_e) => {
-            return ScrollTestResult {
-                hash: "error".to_string(),
-                frames_rendered: 0,
-                resize_mode_changes: 0,
-                skipped_renders: 0,
-                render_calls: vec![],
-                stable: false,
-                border_rendered: false,
-            };
-        }
-    };
-
-    // Get initial skipped_renders count
-    let initial_skipped = if let Ok(debug) = MERMAID_DEBUG.lock() {
-        debug.stats.skipped_renders
-    } else {
-        0
-    };
-
-    // Create a test buffer (simulating a terminal)
-    let term_width = 100u16;
-    let term_height = 40u16;
-    let mut buf = Buffer::empty(Rect {
-        x: 0,
-        y: 0,
-        width: term_width,
-        height: term_height,
-    });
-
-    let image_height = 20u16; // Simulated image height in rows
-    let mut frames: Vec<ScrollFrameInfo> = Vec::new();
-    let mut modes_seen: Vec<String> = Vec::new();
-    let mut border_ok = true;
-
-    // Simulate scrolling: image starts at y=5, then scrolls up and eventually off-screen
-    let scroll_positions: Vec<i32> = vec![5, 3, 1, 0, -5, -10, -15, -20, -25];
-
-    for (frame_idx, &y_offset) in scroll_positions.iter().enumerate() {
-        // Calculate visible area of the image
-        let image_top = y_offset;
-        let image_bottom = y_offset + image_height as i32;
-
-        // Check if any part is visible
-        let visible_top_i32 = image_top.max(0);
-        let visible_bottom_i32 = image_bottom.min(term_height as i32);
-
-        let visible = visible_top_i32 < visible_bottom_i32;
-        let visible_rows = if visible {
-            (visible_bottom_i32 - visible_top_i32) as u16
-        } else {
-            0
-        };
-        let visible_top = visible_top_i32 as u16;
-
-        let mut frame_info = ScrollFrameInfo {
-            frame: frame_idx,
-            y_offset,
-            visible_rows,
-            rendered: false,
-            resize_mode: None,
-        };
-
-        if visible && visible_rows > 0 {
-            // Render at this position
-            let area = Rect {
-                x: 0,
-                y: visible_top,
-                width: term_width,
-                height: visible_rows,
-            };
-
-            let crop_top = y_offset < 0;
-            let rows_used = render_image_widget(hash, area, &mut buf, false, crop_top);
-            frame_info.rendered = rows_used > 0;
-
-            // Check resize mode
-            if let Ok(state) = IMAGE_STATE.lock()
-                && let Some(img_state) = state.get(&hash)
-            {
-                let mode = match img_state.resize_mode {
-                    ResizeMode::Fit => "Fit",
-                    ResizeMode::Scale => "Scale",
-                    ResizeMode::Crop => "Crop",
-                    ResizeMode::Viewport => "Viewport",
-                };
-                frame_info.resize_mode = Some(mode.to_string());
-                modes_seen.push(mode.to_string());
-            }
-
-            // Check border was rendered (first column should have │)
-            if area.x < buf.area().width && area.y < buf.area().height {
-                let cell = &buf[(area.x, area.y)];
-                if cell.symbol() != "│" {
-                    border_ok = false;
-                }
-            }
-        } else {
-            // Image scrolled off-screen, clear should be called
-            clear_image_area(
-                Rect {
-                    x: 0,
-                    y: 0,
-                    width: term_width,
-                    height: term_height,
-                },
-                &mut buf,
-            );
-        }
-
-        frames.push(frame_info);
-    }
-
-    // Check resize mode stability
-    let mode_changes = modes_seen.windows(2).filter(|w| w[0] != w[1]).count();
-
-    // Get final skipped count
-    let final_skipped = if let Ok(debug) = MERMAID_DEBUG.lock() {
-        debug.stats.skipped_renders
-    } else {
-        0
-    };
-
-    ScrollTestResult {
-        hash: format!("{:016x}", hash),
-        frames_rendered: frames.iter().filter(|f| f.rendered).count(),
-        resize_mode_changes: mode_changes,
-        skipped_renders: final_skipped - initial_skipped,
-        render_calls: frames,
-        stable: mode_changes == 0,
-        border_rendered: border_ok,
-    }
-}
-
-/// Hash content for caching
 fn hash_content(content: &str) -> u64 {
     use std::collections::hash_map::DefaultHasher;
 
@@ -1112,10 +1505,14 @@ fn hash_content(content: &str) -> u64 {
 
 /// Get PNG dimensions from file
 fn get_png_dimensions(path: &Path) -> Option<(u32, u32)> {
-    let data = fs::read(path).ok()?;
-    if data.len() > 24 && &data[0..8] == b"\x89PNG\r\n\x1a\n" {
-        let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
-        let height = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+    use std::io::Read as _;
+
+    let mut header = [0u8; 24];
+    let mut file = fs::File::open(path).ok()?;
+    file.read_exact(&mut header).ok()?;
+    if &header[0..8] == b"\x89PNG\r\n\x1a\n" {
+        let width = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
+        let height = u32::from_be_bytes([header[20], header[21], header[22], header[23]]);
         return Some((width, height));
     }
     None
@@ -1126,6 +1523,12 @@ const CACHE_MAX_AGE_SECS: u64 = 3 * 24 * 60 * 60;
 
 /// Maximum total cache size (50 MB)
 const CACHE_MAX_SIZE_BYTES: u64 = 50 * 1024 * 1024;
+
+/// File extensions the render/materialize paths write into the cache dir.
+/// `evict_old_cache` must recognize every one of them: inline images keep
+/// their source container format (`{hash}_inline.jpg` etc.), so an extension
+/// missing here would never be evicted and leak on disk forever.
+const CACHE_FILE_EXTENSIONS: [&str; 7] = ["png", "jpg", "gif", "webp", "bmp", "ico", "img"];
 
 /// Evict old cache files on startup.
 pub fn evict_old_cache() {
@@ -1144,7 +1547,10 @@ pub fn evict_old_cache() {
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().is_some_and(|e| e == "png")
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| CACHE_FILE_EXTENSIONS.contains(&e))
             && let Ok(meta) = entry.metadata()
         {
             let size = meta.len();
@@ -1172,17 +1578,32 @@ pub fn evict_old_cache() {
 
 /// Clear image state (call on app exit to free memory)
 pub fn clear_image_state() {
+    kitty_classic::clear_placements();
     if let Ok(mut state) = IMAGE_STATE.lock() {
         state.clear();
     }
     if let Ok(mut source) = SOURCE_CACHE.lock() {
-        source.entries.clear();
-        source.order.clear();
+        source.clear();
+    }
+    if let Ok(mut fitted) = FITTED_SOURCE_CACHE.lock() {
+        fitted.clear();
+    }
+    if let Ok(mut kitty) = KITTY_VIEWPORT_STATE.lock() {
+        kitty.clear();
     }
     if let Ok(mut last) = LAST_RENDER.lock() {
         last.clear();
     }
 }
+
+#[path = "kitty_cleanup.rs"]
+mod kitty_cleanup;
+pub use kitty_cleanup::{
+    render_pending_terminal_image_cleanup, take_terminal_image_cleanup_payload,
+};
+
+#[cfg(test)]
+static IMAGE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 #[path = "mermaid_tests.rs"]

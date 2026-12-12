@@ -1,7 +1,24 @@
+#![deny(unsafe_code)]
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+mod desktop;
+pub use desktop::desktop_repo_root;
+
+/// Environment variable that marks a child process as running in self-dev client
+/// mode. Defined here (a low-level crate) so cross-cutting consumers (telemetry,
+/// process title, server tester spawning) can reference it without depending on
+/// the `cli` subsystem.
+pub const CLIENT_SELFDEV_ENV: &str = "JCODE_CLIENT_SELFDEV_MODE";
+
+/// Returns true if the current process was launched in self-dev client mode
+/// (i.e. `CLIENT_SELFDEV_ENV` is set). Defined in this low-level crate so any
+/// consumer can check self-dev mode without depending on the `cli` subsystem.
+pub fn client_selfdev_requested() -> bool {
+    jcode_env::var(CLIENT_SELFDEV_ENV).is_ok()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReloadRecoveryDirective {
@@ -21,7 +38,6 @@ pub struct SelfDevBuildCommand {
 pub enum SelfDevBuildTarget {
     Auto,
     Tui,
-    Desktop,
     All,
 }
 
@@ -30,10 +46,9 @@ impl SelfDevBuildTarget {
         match value.unwrap_or("auto").trim().to_ascii_lowercase().as_str() {
             "" | "auto" => Ok(Self::Auto),
             "tui" | "jcode" => Ok(Self::Tui),
-            "desktop" | "jcode-desktop" => Ok(Self::Desktop),
             "all" | "both" => Ok(Self::All),
             other => anyhow::bail!(
-                "invalid selfdev build target `{}`; expected auto, tui, desktop, or all",
+                "invalid selfdev build target `{}`; expected auto, tui, or all",
                 other
             ),
         }

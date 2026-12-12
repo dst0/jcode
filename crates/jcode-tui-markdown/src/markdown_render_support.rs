@@ -14,6 +14,31 @@ pub fn extract_copy_targets_from_rendered_lines(lines: &[Line<'static>]) -> Vec<
     while idx < lines.len() {
         let text = line_plain_text(&lines[idx]);
         let trimmed = text.trim_start();
+        // Successful LaTeX image renders emit a dim `math` label followed by an
+        // image placeholder. The source is kept in a bounded hash registry so
+        // both the inline badge and semantic text selection can recover the
+        // original markup instead of copying an opaque image marker.
+        if trimmed == "math"
+            && let Some(marker) = lines.get(idx + 1)
+            && let Some(source) = latex_image::copy_source_for_placeholder(marker)
+        {
+            let rows = mermaid::parse_inline_image_placeholder(marker)
+                .map(|(_, rows, _)| rows as usize)
+                .unwrap_or(1)
+                .max(1);
+            let end = (idx + 1 + rows).min(lines.len());
+            targets.push(RawCopyTarget {
+                kind: CopyTargetKind::Math {
+                    display: source.display,
+                },
+                content: latex_image::copy_text(&source),
+                start_raw_line: idx,
+                end_raw_line: end,
+                badge_raw_line: idx,
+            });
+            idx = end;
+            continue;
+        }
         if let Some(rest) = trimmed.strip_prefix("┌─ ") {
             let label = rest.trim();
             let language = if label.is_empty() || label == "code" {
@@ -37,6 +62,20 @@ pub fn extract_copy_targets_from_rendered_lines(lines: &[Line<'static>]) -> Vec<
                 }
                 idx += 1;
             }
+            // Unicode display-math frames copy their LaTeX source, not the
+            // terminal approximation that is drawn.
+            if label == "math"
+                && let Some(source) = math_copy::display_math_source(&content_lines)
+            {
+                targets.push(RawCopyTarget {
+                    kind: CopyTargetKind::Math { display: true },
+                    content: format!("$$\n{source}\n$$"),
+                    start_raw_line: start,
+                    end_raw_line: idx,
+                    badge_raw_line: badge_line,
+                });
+                continue;
+            }
             targets.push(RawCopyTarget {
                 kind: CopyTargetKind::CodeBlock { language },
                 content: content_lines.join("\n"),
@@ -46,15 +85,91 @@ pub fn extract_copy_targets_from_rendered_lines(lines: &[Line<'static>]) -> Vec<
             });
             continue;
         }
+        // Blockquote lines render flush-left with a `│ ` gutter (repeated when
+        // nested). Code/math frame bodies also use the gutter, but those are
+        // consumed by the `┌─` frame branch above, so any gutter line reached
+        // here belongs to a blockquote.
+        if is_blockquote_gutter_line(&text) {
+            let start = idx;
+            let mut content_lines = Vec::new();
+            while idx < lines.len() {
+                let line_text = line_plain_text(&lines[idx]);
+                if is_blockquote_gutter_line(&line_text) {
+                    content_lines.push(strip_blockquote_gutter(&line_text).to_string());
+                    idx += 1;
+                    continue;
+                }
+                // Nested quotes (and multi-paragraph quotes) render a blank
+                // separator line between gutter runs. Bridge blank lines when
+                // the run resumes with another gutter line so the whole quote
+                // gets a single badge.
+                if line_text.trim().is_empty() {
+                    let mut probe = idx + 1;
+                    while probe < lines.len() && line_plain_text(&lines[probe]).trim().is_empty() {
+                        probe += 1;
+                    }
+                    if probe < lines.len()
+                        && is_blockquote_gutter_line(&line_plain_text(&lines[probe]))
+                    {
+                        for _ in idx..probe {
+                            content_lines.push(String::new());
+                        }
+                        idx = probe;
+                        continue;
+                    }
+                }
+                break;
+            }
+            targets.push(RawCopyTarget {
+                kind: CopyTargetKind::Blockquote,
+                content: content_lines.join("\n"),
+                start_raw_line: start,
+                end_raw_line: idx,
+                badge_raw_line: start,
+            });
+            continue;
+        }
         idx += 1;
     }
 
     targets
 }
 
-/// Render a table as ASCII-style lines
-/// max_width: Optional maximum width for the entire table
-pub(super) fn render_table(rows: &[Vec<String>], max_width: Option<usize>) -> Vec<Line<'static>> {
+/// A rendered blockquote line starts (without indentation) with the `│ `
+/// gutter or is a bare `│` continuation. Table rows use ` │ ` separators
+/// mid-line and pad the first cell, so requiring a flush-left gutter avoids
+/// misclassifying them.
+fn is_blockquote_gutter_line(text: &str) -> bool {
+    text.starts_with("│ ") || text.trim_end() == "│"
+}
+
+/// Strip every leading `│ ` gutter level (nested quotes repeat it) from a
+/// rendered blockquote line.
+fn strip_blockquote_gutter(text: &str) -> &str {
+    let mut rest = text;
+    loop {
+        if let Some(next) = rest.strip_prefix("│ ") {
+            rest = next;
+        } else if rest.trim_end() == "│" {
+            return "";
+        } else {
+            return rest;
+        }
+    }
+}
+
+/// Render a table as ASCII-style lines, honouring the delimiter row's
+/// per-column alignment.
+///
+/// `max_width` bounds the whole table. `alignments` may be empty, in which case
+/// every column is left-aligned: a right-aligned numeric column that renders
+/// left-aligned misreads what the author wrote, and the alignment is the one
+/// piece of table structure a front-end cannot recover from the cells alone.
+pub(super) fn render_table_aligned(
+    rows: &[Vec<String>],
+    max_width: Option<usize>,
+    alignments: &[jcode_render_core::Alignment],
+) -> Vec<Line<'static>> {
     if rows.is_empty() {
         return vec![];
     }
@@ -103,48 +218,74 @@ pub(super) fn render_table(rows: &[Vec<String>], max_width: Option<usize>) -> Ve
         }
     }
 
-    // Render each row
+    // Render each row. Cells that exceed their allocated column width are
+    // wrapped into multiple physical lines instead of being truncated, so table
+    // output remains bounded to the terminal width without hiding content.
     for (row_idx, row) in rows.iter().enumerate() {
-        let mut spans: Vec<Span<'static>> = Vec::new();
+        let wrapped_cells: Vec<Vec<String>> = row
+            .iter()
+            .enumerate()
+            .map(|(i, cell)| {
+                let col_width = col_widths
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| UnicodeWidthStr::width(cell.as_str()));
+                wrap_table_cell(cell, col_width)
+            })
+            .collect();
+        let physical_rows = wrapped_cells
+            .iter()
+            .map(|cell_lines| cell_lines.len())
+            .max()
+            .unwrap_or(1);
 
-        for (i, cell) in row.iter().enumerate() {
-            let display_width = UnicodeWidthStr::width(cell.as_str());
-            let col_width = col_widths.get(i).copied().unwrap_or(display_width);
+        for physical_idx in 0..physical_rows {
+            let mut spans: Vec<Span<'static>> = Vec::new();
 
-            let display_text = if display_width > col_width {
-                let mut truncated = String::new();
-                let mut w = 0;
-                for ch in cell.chars() {
-                    let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                    if w + cw + 1 > col_width {
-                        break;
+            for (i, cell_lines) in wrapped_cells.iter().enumerate() {
+                let display_text = cell_lines
+                    .get(physical_idx)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let col_width = col_widths
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| UnicodeWidthStr::width(display_text));
+                let text_width = UnicodeWidthStr::width(display_text);
+                let pad = col_width.saturating_sub(text_width);
+                let padded = match alignments.get(i).copied().unwrap_or_default() {
+                    jcode_render_core::Alignment::Left => {
+                        format!("{}{}", display_text, " ".repeat(pad))
                     }
-                    truncated.push(ch);
-                    w += cw;
+                    jcode_render_core::Alignment::Right => {
+                        format!("{}{}", " ".repeat(pad), display_text)
+                    }
+                    jcode_render_core::Alignment::Center => {
+                        let left = pad / 2;
+                        format!(
+                            "{}{}{}",
+                            " ".repeat(left),
+                            display_text,
+                            " ".repeat(pad - left)
+                        )
+                    }
+                };
+
+                // Header row gets bold styling
+                let style = if row_idx == 0 {
+                    Style::default().fg(bold_color()).bold()
+                } else {
+                    Style::default().fg(text_color())
+                };
+
+                if i > 0 {
+                    spans.push(Span::styled(" │ ", Style::default().fg(table_color())));
                 }
-                truncated.push('…');
-                truncated
-            } else {
-                cell.clone()
-            };
-            let text_width = UnicodeWidthStr::width(display_text.as_str());
-            let pad = col_width.saturating_sub(text_width);
-            let padded = format!("{}{}", display_text, " ".repeat(pad));
-
-            // Header row gets bold styling
-            let style = if row_idx == 0 {
-                Style::default().fg(bold_color()).bold()
-            } else {
-                Style::default().fg(text_color())
-            };
-
-            if i > 0 {
-                spans.push(Span::styled(" │ ", Style::default().fg(table_color())));
+                spans.push(Span::styled(padded, style));
             }
-            spans.push(Span::styled(padded, style));
-        }
 
-        lines.push(Line::from(spans).left_aligned());
+            lines.push(Line::from(spans).left_aligned());
+        }
 
         // Add separator after header row
         if row_idx == 0 {
@@ -163,9 +304,78 @@ pub(super) fn render_table(rows: &[Vec<String>], max_width: Option<usize>) -> Ve
     lines
 }
 
+fn wrap_table_cell(cell: &str, width: usize) -> Vec<String> {
+    if width == 0 || cell.is_empty() {
+        return vec![String::new()];
+    }
+
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_width = 0usize;
+
+    for word in cell.split(' ') {
+        let word_width = UnicodeWidthStr::width(word);
+        let space_width = usize::from(!current.is_empty());
+
+        if !current.is_empty() && current_width + space_width + word_width <= width {
+            current.push(' ');
+            current.push_str(word);
+            current_width += space_width + word_width;
+            continue;
+        }
+
+        if !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+            current_width = 0;
+        }
+
+        if word_width <= width {
+            current.push_str(word);
+            current_width = word_width;
+        } else {
+            for chunk in wrap_long_table_word(word, width) {
+                if UnicodeWidthStr::width(chunk.as_str()) == width {
+                    lines.push(chunk);
+                } else {
+                    current = chunk;
+                    current_width = UnicodeWidthStr::width(current.as_str());
+                }
+            }
+        }
+    }
+
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+
+    lines
+}
+
+fn wrap_long_table_word(word: &str, width: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut current_width = 0usize;
+
+    for ch in word.chars() {
+        let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if current_width + ch_width > width && !current.is_empty() {
+            chunks.push(std::mem::take(&mut current));
+            current_width = 0;
+        }
+        current.push(ch);
+        current_width += ch_width;
+    }
+
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+
+    chunks
+}
+
 /// Render a table with a specific max width constraint
 pub fn render_table_with_width(rows: &[Vec<String>], max_width: usize) -> Vec<Line<'static>> {
-    render_table(rows, Some(max_width))
+    render_table_aligned(rows, Some(max_width), &[])
 }
 
 /// Highlight a code block with syntax highlighting (cached)
@@ -215,13 +425,7 @@ pub(super) fn highlight_code(code: &str, lang: Option<&str>) -> Vec<Line<'static
 
         match highlighted {
             Ok(ranges) => {
-                let spans: Vec<Span<'static>> = ranges
-                    .into_iter()
-                    .map(|(style, text)| {
-                        Span::styled(text.to_string(), syntect_to_ratatui_style(style))
-                    })
-                    .collect();
-                lines.push(Line::from(spans));
+                lines.push(Line::from(syntect_ranges_to_spans(ranges)));
             }
             Err(_) => {
                 // Fallback to plain text
@@ -234,6 +438,37 @@ pub(super) fn highlight_code(code: &str, lang: Option<&str>) -> Vec<Line<'static
     }
 
     lines
+}
+
+/// Convert syntect ranges to spans, merging neighbours whose terminal style is
+/// identical. Syntect emits one range per scope token, so code lines produced
+/// ~3 bytes per span; each `Span` is ~56 bytes, which made span structs the
+/// dominant cost (20 MB of 26 MB) of a long session's prepared body cache.
+fn syntect_ranges_to_spans(ranges: Vec<(SynStyle, &str)>) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(ranges.len().min(8));
+    for (style, text) in ranges {
+        let style = syntect_to_ratatui_style(style);
+        if let Some(last) = spans.last_mut() {
+            // Whitespace shows no foreground colour, so a whitespace run can
+            // join either neighbour when background and modifiers match.
+            let same_ink = last.style.bg == style.bg
+                && last.style.add_modifier == style.add_modifier
+                && last.style.sub_modifier == style.sub_modifier
+                && last.style.underline_color == style.underline_color;
+            if last.style == style || (same_ink && text.trim().is_empty()) {
+                last.content.to_mut().push_str(text);
+                continue;
+            }
+            if same_ink && last.content.trim().is_empty() {
+                last.content.to_mut().push_str(text);
+                last.style = style;
+                continue;
+            }
+        }
+        spans.push(Span::styled(text.to_string(), style));
+    }
+    spans.shrink_to_fit();
+    spans
 }
 
 /// Convert syntect style to ratatui style
@@ -255,10 +490,7 @@ pub fn highlight_line(code: &str, ext: Option<&str>) -> Vec<Span<'static>> {
     let mut highlighter = HighlightLines::new(syntax, theme);
 
     match highlighter.highlight_line(code, &SYNTAX_SET) {
-        Ok(ranges) => ranges
-            .into_iter()
-            .map(|(style, text)| Span::styled(text.to_string(), syntect_to_ratatui_style(style)))
-            .collect(),
+        Ok(ranges) => syntect_ranges_to_spans(ranges),
         Err(_) => {
             vec![Span::raw(code.to_string())]
         }
@@ -288,13 +520,7 @@ pub fn highlight_file_lines(
         if let Ok(ranges) = highlighter.highlight_line(line, &SYNTAX_SET)
             && line_numbers.contains(&line_num)
         {
-            let spans: Vec<Span<'static>> = ranges
-                .into_iter()
-                .map(|(style, text)| {
-                    Span::styled(text.to_string(), syntect_to_ratatui_style(style))
-                })
-                .collect();
-            results.push((line_num, spans));
+            results.push((line_num, syntect_ranges_to_spans(ranges)));
         }
     }
 
@@ -317,4 +543,22 @@ pub(super) fn placeholder_code_block(code: &str, lang: Option<&str>) -> Vec<Line
 /// Check if two ranges overlap
 pub(super) fn ranges_overlap(a: std::ops::Range<usize>, b: std::ops::Range<usize>) -> bool {
     a.start < b.end && b.start < a.end
+}
+
+#[cfg(test)]
+mod lean_highlighting_tests {
+    use super::*;
+
+    #[test]
+    fn lean_fences_and_file_lines_have_token_colors() {
+        let code = "theorem identity (n : Nat) : n = n := by rfl";
+        let block = highlight_code(code, Some("lean"));
+        for spans in [&block[0].spans, &highlight_line(code, Some("lean"))] {
+            assert_eq!(
+                spans.iter().map(|s| s.content.as_ref()).collect::<String>(),
+                code
+            );
+            assert!(spans.windows(2).any(|w| w[0].style.fg != w[1].style.fg));
+        }
+    }
 }

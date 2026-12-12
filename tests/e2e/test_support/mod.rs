@@ -15,12 +15,9 @@ pub(crate) use jcode::server;
 pub(crate) use jcode::session::{Session, StoredCompactionState};
 pub(crate) use jcode::tool::Registry;
 pub(crate) use std::ffi::OsString;
+#[cfg(unix)]
 pub(crate) use std::io::Read;
 pub(crate) use std::net::TcpListener as StdTcpListener;
-#[cfg(unix)]
-use std::os::fd::FromRawFd;
-#[cfg(unix)]
-use std::os::unix::ffi::OsStrExt;
 pub(crate) use std::process::{Child, Command, Stdio};
 pub(crate) use std::sync::Arc;
 pub(crate) use std::sync::Mutex;
@@ -59,6 +56,9 @@ pub(crate) struct TestEnvGuard {
     prev_runtime_dir: Option<OsString>,
     prev_test_session: Option<OsString>,
     prev_debug_control: Option<OsString>,
+    prev_runtime_provider: Option<OsString>,
+    prev_active_provider: Option<OsString>,
+    prev_openrouter_cache_namespace: Option<OsString>,
     _temp_home: tempfile::TempDir,
 }
 
@@ -68,10 +68,16 @@ impl TestEnvGuard {
         let temp_home = tempfile::Builder::new()
             .prefix("jcode-e2e-home-")
             .tempdir()?;
-        let prev_home = std::env::var_os("JCODE_HOME");
-        let prev_runtime_dir = std::env::var_os("JCODE_RUNTIME_DIR");
-        let prev_test_session = std::env::var_os("JCODE_TEST_SESSION");
-        let prev_debug_control = std::env::var_os("JCODE_DEBUG_CONTROL");
+        // No telemetry: a concurrency lease finishing at runtime shutdown otherwise recreates
+        // telemetry_concurrency_v2/ after the TempDir is removed, leaking one dir per test.
+        std::fs::write(temp_home.path().join("no_telemetry"), b"")?;
+        let prev_home = jcode_env::var_os("JCODE_HOME");
+        let prev_runtime_dir = jcode_env::var_os("JCODE_RUNTIME_DIR");
+        let prev_test_session = jcode_env::var_os("JCODE_TEST_SESSION");
+        let prev_debug_control = jcode_env::var_os("JCODE_DEBUG_CONTROL");
+        let prev_runtime_provider = jcode_env::var_os("JCODE_RUNTIME_PROVIDER");
+        let prev_active_provider = jcode_env::var_os("JCODE_ACTIVE_PROVIDER");
+        let prev_openrouter_cache_namespace = jcode_env::var_os("JCODE_OPENROUTER_CACHE_NAMESPACE");
         let runtime_dir = temp_home.path().join("runtime");
         std::fs::create_dir_all(&runtime_dir)?;
 
@@ -79,6 +85,15 @@ impl TestEnvGuard {
         jcode::env::set_var("JCODE_RUNTIME_DIR", &runtime_dir);
         jcode::env::set_var("JCODE_TEST_SESSION", "1");
         jcode::env::set_var("JCODE_DEBUG_CONTROL", "1");
+        jcode::env::remove_var("JCODE_RUNTIME_PROVIDER");
+        jcode::env::remove_var("JCODE_ACTIVE_PROVIDER");
+        jcode::env::remove_var("JCODE_OPENROUTER_CACHE_NAMESPACE");
+        // Disable the memory sidecar/extraction in e2e runs. Its background
+        // extraction makes its own provider `complete()` call, which would steal
+        // a queued mock response from the scenario under test and make turn
+        // outcomes nondeterministic across transports.
+        jcode::env::set_var("JCODE_MEMORY_ENABLED", "0");
+        jcode::env::set_var("JCODE_MEMORY_SIDECAR_ENABLED", "0");
 
         Ok(Self {
             _lock: lock,
@@ -86,6 +101,9 @@ impl TestEnvGuard {
             prev_runtime_dir,
             prev_test_session,
             prev_debug_control,
+            prev_runtime_provider,
+            prev_active_provider,
+            prev_openrouter_cache_namespace,
             _temp_home: temp_home,
         })
     }
@@ -116,6 +134,27 @@ impl Drop for TestEnvGuard {
         } else {
             jcode::env::remove_var("JCODE_DEBUG_CONTROL");
         }
+
+        if let Some(prev_runtime_provider) = &self.prev_runtime_provider {
+            jcode::env::set_var("JCODE_RUNTIME_PROVIDER", prev_runtime_provider);
+        } else {
+            jcode::env::remove_var("JCODE_RUNTIME_PROVIDER");
+        }
+
+        if let Some(prev_active_provider) = &self.prev_active_provider {
+            jcode::env::set_var("JCODE_ACTIVE_PROVIDER", prev_active_provider);
+        } else {
+            jcode::env::remove_var("JCODE_ACTIVE_PROVIDER");
+        }
+
+        if let Some(prev_openrouter_cache_namespace) = &self.prev_openrouter_cache_namespace {
+            jcode::env::set_var(
+                "JCODE_OPENROUTER_CACHE_NAMESPACE",
+                prev_openrouter_cache_namespace,
+            );
+        } else {
+            jcode::env::remove_var("JCODE_OPENROUTER_CACHE_NAMESPACE");
+        }
     }
 }
 
@@ -130,7 +169,7 @@ pub(crate) struct EnvVarGuard {
 
 impl EnvVarGuard {
     pub(crate) fn set(name: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
-        let prev = std::env::var_os(name);
+        let prev = jcode_env::var_os(name);
         jcode::env::set_var(name, value);
         Self { name, prev }
     }
@@ -320,14 +359,26 @@ impl WsTestClient {
     async fn subscribe(&mut self) -> Result<u64> {
         let id = self.next_id;
         self.next_id += 1;
+        let working_dir = std::env::current_dir()?.to_string_lossy().into_owned();
         self.send_request(Request::Subscribe {
+            history_base: None,
+            system_prompt: None,
+            tool_allowlist: None,
+            supports_pdf_panels: false,
+            supports_user_response: false,
+            supports_server_failover: false,
+            supports_turn_identity: false,
+            crash_on_disconnect: false,
+            continue_on_disconnect: false,
             id,
-            working_dir: None,
+            working_dir: Some(working_dir),
             selfdev: None,
             target_session_id: None,
             client_instance_id: None,
+            client_name: None,
             client_has_local_history: false,
             allow_session_takeover: false,
+            terminal_env: Vec::new(),
         })
         .await
     }
@@ -343,9 +394,12 @@ impl WsTestClient {
         self.next_id += 1;
         self.send_request(Request::Message {
             id,
+            jarvis_voice: false,
             content: content.to_string(),
             images: vec![],
             system_reminder: None,
+            active_skill: None,
+            no_reply: false,
         })
         .await
     }
@@ -357,6 +411,7 @@ impl WsTestClient {
             id,
             session_id: session_id.to_string(),
             client_instance_id: None,
+            client_name: None,
             client_has_local_history: false,
             allow_session_takeover: false,
         })
@@ -565,7 +620,7 @@ pub(crate) async fn run_unix_transport_scenario() -> Result<TransportScenarioRes
                 let state = debug_run_command(debug_socket_path.clone(), "state", None)
                     .await
                     .unwrap_or_else(|e| format!("<state error: {e}>"));
-                let logs = std::env::var_os("JCODE_HOME")
+                let logs = jcode_env::var_os("JCODE_HOME")
                     .and_then(|home| latest_log_excerpt(std::path::Path::new(&home)));
                 let seen = message_events
                     .iter()
@@ -577,6 +632,25 @@ pub(crate) async fn run_unix_transport_scenario() -> Result<TransportScenarioRes
                     , logs.unwrap_or_else(|| "<no logs>".to_string())
                 );
             }
+        }
+
+        // The assistant message persists asynchronously after `Done`. Poll the
+        // live session history (the same `agent.messages()` that resume reads)
+        // until both the user and assistant messages are present, so the resume
+        // snapshot is deterministic across transports.
+        let persist_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let messages = client.get_history().await?;
+            if messages.len() >= 2 {
+                break;
+            }
+            if Instant::now() >= persist_deadline {
+                anyhow::bail!(
+                    "unix: timed out waiting for assistant message to persist (history had {} message(s))",
+                    messages.len()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
         let resume_id = client.resume_session(&server_session_id).await?;
@@ -651,6 +725,31 @@ pub(crate) async fn run_websocket_transport_scenario() -> Result<TransportScenar
 
         let message_id = client.send_message("hello over transport").await?;
         collect_until_done_ws(&mut client, message_id).await?;
+
+        // Wait for the assistant message to persist (see the unix scenario): poll
+        // the live history until both messages are present so the resume snapshot
+        // matches across transports rather than racing async persistence.
+        let persist_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let history_id = client.get_history().await?;
+            let events = collect_until_history_ws(&mut client, history_id).await?;
+            let message_count = events
+                .iter()
+                .find_map(|event| match event {
+                    ServerEvent::History { messages, .. } => Some(messages.len()),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            if message_count >= 2 {
+                break;
+            }
+            if Instant::now() >= persist_deadline {
+                anyhow::bail!(
+                    "websocket: timed out waiting for assistant message to persist (history had {message_count} message(s))"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
 
         let resume_id = client.resume_session(&server_session_id).await?;
         let resume_events = collect_until_history_ws(&mut client, resume_id).await?;
@@ -833,6 +932,20 @@ pub(crate) async fn wait_for_server_client(
     }
 }
 
+pub(crate) async fn subscribe_client(client: &mut server::Client) -> Result<()> {
+    let subscribe_id = client.subscribe().await?;
+    let _ = collect_until_done_unix(client, subscribe_id).await?;
+    Ok(())
+}
+
+pub(crate) async fn wait_for_subscribed_server_client(
+    socket_path: &std::path::Path,
+) -> Result<server::Client> {
+    let mut client = wait_for_server_client(socket_path).await?;
+    subscribe_client(&mut client).await?;
+    Ok(client)
+}
+
 pub(crate) fn kill_child(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
@@ -866,35 +979,10 @@ impl PtyChild {
 }
 
 #[cfg(unix)]
-#[allow(
-    clippy::unnecessary_mut_passed,
-    reason = "libc::openpty takes a mutable winsize pointer on Apple targets"
-)]
 pub(crate) fn spawn_pty_child(mut cmd: Command) -> Result<PtyChild> {
-    let mut master_fd = -1;
-    let mut slave_fd = -1;
-    let mut winsize = libc::winsize {
-        ws_row: 40,
-        ws_col: 120,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-
-    let rc = unsafe {
-        libc::openpty(
-            &mut master_fd,
-            &mut slave_fd,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut winsize,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-
-    let master = unsafe { std::fs::File::from_raw_fd(master_fd) };
-    let slave = unsafe { std::fs::File::from_raw_fd(slave_fd) };
+    let (master, slave) = jcode_sys::openpty(40, 120)?;
+    let master = std::fs::File::from(master);
+    let slave = std::fs::File::from(slave);
     let writer = master.try_clone()?;
 
     cmd.env("TERM", "xterm-256color");
@@ -927,39 +1015,19 @@ pub(crate) fn spawn_pty_child(mut cmd: Command) -> Result<PtyChild> {
 
 #[cfg(unix)]
 pub(crate) fn set_file_mtime(path: &std::path::Path, when: std::time::SystemTime) -> Result<()> {
-    let duration = when
-        .duration_since(std::time::UNIX_EPOCH)
+    when.duration_since(std::time::UNIX_EPOCH)
         .context("mtime must be after unix epoch")?;
-    let times = [
-        libc::timespec {
-            tv_sec: duration.as_secs() as libc::time_t,
-            tv_nsec: duration.subsec_nanos() as libc::c_long,
-        },
-        libc::timespec {
-            tv_sec: duration.as_secs() as libc::time_t,
-            tv_nsec: duration.subsec_nanos() as libc::c_long,
-        },
-    ];
-    let path_cstr = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, path_cstr.as_ptr(), times.as_ptr(), 0) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
+    std::fs::File::options().write(true).open(path)?.set_times(
+        std::fs::FileTimes::new()
+            .set_accessed(when)
+            .set_modified(when),
+    )?;
     Ok(())
 }
 
 #[cfg(unix)]
 pub(crate) fn current_process_cpu_time() -> Result<Duration> {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let usage = unsafe { usage.assume_init() };
-    let to_duration = |tv: libc::timeval| {
-        Duration::from_secs(tv.tv_sec as u64) + Duration::from_micros(tv.tv_usec as u64)
-    };
-    Ok(to_duration(usage.ru_utime) + to_duration(usage.ru_stime))
+    Ok(jcode_sys::process_cpu_time()?)
 }
 
 #[cfg(not(unix))]
@@ -1051,275 +1119,11 @@ pub(crate) async fn wait_for_debug_client_count(
 }
 
 #[cfg(unix)]
-pub(crate) async fn wait_for_selfdev_reload_cycle(
-    debug_socket_path: &std::path::Path,
-    expected_session_id: &str,
-    previous_server_id: &str,
-    timeout: Duration,
-) -> Result<String> {
-    let deadline = Instant::now() + timeout;
-    let mut last_observation = "no server/client observation yet".to_string();
-    let mut stable_since: Option<Instant> = None;
-
-    while Instant::now() < deadline {
-        let marker_active = jcode::server::reload_marker_active(Duration::from_secs(30));
-        let server_info = match tokio::time::timeout(
-            Duration::from_millis(750),
-            debug_run_command(debug_socket_path.to_path_buf(), "server:info", None),
-        )
-        .await
-        {
-            Ok(Ok(output)) => output,
-            Ok(Err(err)) => {
-                last_observation =
-                    format!("server:info failed while marker_active={marker_active}: {err}");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-            Err(_) => {
-                last_observation =
-                    format!("server:info timed out while marker_active={marker_active}");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-        };
-
-        let server_info_json: serde_json::Value = serde_json::from_str(&server_info)?;
-        let Some(server_id) = server_info_json.get("id").and_then(|v| v.as_str()) else {
-            last_observation = format!("server:info missing id: {}", server_info);
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            continue;
-        };
-
-        if server_id == previous_server_id {
-            last_observation = format!(
-                "server id still {} while marker_active={marker_active}",
-                previous_server_id
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            continue;
-        }
-
-        let clients_map = match tokio::time::timeout(
-            Duration::from_millis(750),
-            debug_run_command(debug_socket_path.to_path_buf(), "clients:map", None),
-        )
-        .await
-        {
-            Ok(Ok(output)) => output,
-            Ok(Err(err)) => {
-                last_observation = format!(
-                    "clients:map failed on replacement server {}: {}",
-                    server_id, err
-                );
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-            Err(_) => {
-                last_observation =
-                    format!("clients:map timed out on replacement server {}", server_id);
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-        };
-
-        let clients_json: serde_json::Value = serde_json::from_str(&clients_map)?;
-        let clients = clients_json
-            .get("clients")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let session_connected = clients.iter().any(|client| {
-            client.get("session_id").and_then(|v| v.as_str()) == Some(expected_session_id)
-        });
-
-        if !session_connected || clients.len() != 1 {
-            last_observation = format!(
-                "replacement server {} not yet stable for session {} (client_count={}): {}",
-                server_id,
-                expected_session_id,
-                clients.len(),
-                clients_map
-            );
-            stable_since = None;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            continue;
-        }
-
-        match stable_since {
-            Some(since) if since.elapsed() >= Duration::from_millis(150) => {
-                return Ok(server_id.to_string());
-            }
-            Some(_) => {}
-            None => {
-                stable_since = Some(Instant::now());
-            }
-        }
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    anyhow::bail!(
-        "Self-dev reload did not reconnect within {}s: {}",
-        timeout.as_secs_f32(),
-        last_observation
-    )
-}
-
+#[path = "mod/selfdev_reload.rs"]
+mod selfdev_reload;
 #[cfg(unix)]
-pub(crate) async fn wait_for_selfdev_client_reload_cycle(
-    debug_socket_path: &std::path::Path,
-    expected_session_id: &str,
-    previous_client_id: &str,
-    expected_server_id: &str,
-    timeout: Duration,
-) -> Result<String> {
-    let deadline = Instant::now() + timeout;
-    let mut last_observation = "no client reload observation yet".to_string();
-    let mut stable_since: Option<Instant> = None;
-
-    while Instant::now() < deadline {
-        let server_info = match tokio::time::timeout(
-            Duration::from_millis(750),
-            debug_run_command(debug_socket_path.to_path_buf(), "server:info", None),
-        )
-        .await
-        {
-            Ok(Ok(output)) => output,
-            Ok(Err(err)) => {
-                last_observation = format!("server:info failed during client reload: {err}");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-            Err(_) => {
-                last_observation = "server:info timed out during client reload".to_string();
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-        };
-
-        let server_info_json: serde_json::Value = serde_json::from_str(&server_info)?;
-        let Some(server_id) = server_info_json.get("id").and_then(|v| v.as_str()) else {
-            last_observation = format!("server:info missing id: {}", server_info);
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            continue;
-        };
-
-        if server_id != expected_server_id {
-            last_observation = format!(
-                "client reload unexpectedly changed server {} -> {}",
-                expected_server_id, server_id
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            continue;
-        }
-
-        let clients_map = match tokio::time::timeout(
-            Duration::from_millis(750),
-            debug_run_command(debug_socket_path.to_path_buf(), "clients:map", None),
-        )
-        .await
-        {
-            Ok(Ok(output)) => output,
-            Ok(Err(err)) => {
-                last_observation = format!("clients:map failed during client reload: {err}");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-            Err(_) => {
-                last_observation = "clients:map timed out during client reload".to_string();
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-        };
-
-        let clients_json: serde_json::Value = serde_json::from_str(&clients_map)?;
-        let clients = clients_json
-            .get("clients")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let new_client_id = clients.iter().find_map(|client| {
-            let session_id = client.get("session_id").and_then(|v| v.as_str())?;
-            if session_id != expected_session_id {
-                return None;
-            }
-            client
-                .get("client_id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-        });
-
-        let Some(new_client_id) = new_client_id else {
-            last_observation = format!(
-                "clients:map missing session {}: {}",
-                expected_session_id, clients_map
-            );
-            stable_since = None;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            continue;
-        };
-
-        if new_client_id == previous_client_id {
-            last_observation = format!(
-                "client id still {} for session {}",
-                previous_client_id, expected_session_id
-            );
-            stable_since = None;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            continue;
-        }
-
-        if clients.len() != 1 {
-            last_observation = format!(
-                "client reload not yet stable for session {} (client_count={}): {}",
-                expected_session_id,
-                clients.len(),
-                clients_map
-            );
-            stable_since = None;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            continue;
-        }
-
-        match stable_since {
-            Some(since) if since.elapsed() >= Duration::from_millis(150) => {
-                return Ok(new_client_id);
-            }
-            Some(_) => {}
-            None => {
-                stable_since = Some(Instant::now());
-            }
-        }
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    anyhow::bail!(
-        "Self-dev client reload did not reconnect within {}s: {}",
-        timeout.as_secs_f32(),
-        last_observation
-    )
-}
-
-pub(crate) fn latest_log_excerpt(home_dir: &std::path::Path) -> Option<String> {
-    let logs_dir = home_dir.join("logs");
-    let mut entries = std::fs::read_dir(logs_dir)
-        .ok()?
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .collect::<Vec<_>>();
-    entries.sort();
-    let latest = entries.pop()?;
-    let content = std::fs::read_to_string(latest).ok()?;
-    let tail = content
-        .lines()
-        .rev()
-        .take(120)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n");
-    Some(tail)
-}
+pub(crate) use selfdev_reload::{
+    wait_for_selfdev_client_reload_cycle, wait_for_selfdev_reload_cycle,
+};
+mod logs;
+pub(crate) use logs::latest_log_excerpt;

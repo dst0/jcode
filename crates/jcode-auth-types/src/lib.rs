@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 use serde::{Deserialize, Serialize};
 
 /// State of a single auth credential
@@ -10,6 +11,17 @@ pub enum AuthState {
     /// Credential is not configured
     #[default]
     NotConfigured,
+}
+
+impl AuthState {
+    /// Short, stable, log-friendly label for this credential state.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::Expired => "expired",
+            Self::NotConfigured => "not_configured",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +130,29 @@ impl AuthValidationMethod {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthReadinessLevel {
+    #[default]
+    None,
+    CredentialPresent,
+    Authenticated,
+    RequestValid,
+    DeploymentValid,
+}
+
+impl AuthReadinessLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "not configured",
+            Self::CredentialPresent => "credential present",
+            Self::Authenticated => "authenticated",
+            Self::RequestValid => "request valid",
+            Self::DeploymentValid => "deployment valid",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProviderValidationRecord {
     pub checked_at_ms: i64,
@@ -134,4 +169,18 @@ pub struct ProviderRefreshRecord {
     pub last_success_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Fingerprint of a refresh token the provider rejected *permanently*
+    /// (`invalid_grant`, revoked, or otherwise unrecoverable).
+    ///
+    /// A permanently dead token cannot become valid again, so re-attempting it
+    /// only costs a network round-trip on the critical path of every turn.
+    /// Storing the fingerprint (never the token) lets callers skip that retry
+    /// while still refreshing immediately once re-login mints a new token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_refresh_fingerprint: Option<String>,
+    /// Durable rejection history across accounts. A success with another token
+    /// must never resurrect an already rejected refresh token. The singular
+    /// field above is retained for compatibility with older state files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_refresh_fingerprints: Vec<String>,
 }

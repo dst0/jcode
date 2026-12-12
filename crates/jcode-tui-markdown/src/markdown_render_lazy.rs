@@ -5,18 +5,40 @@ pub fn render_markdown_lazy(
     max_width: Option<usize>,
     visible_range: std::ops::Range<usize>,
 ) -> Vec<Line<'static>> {
-    let text = escape_currency_dollars(text);
+    render_markdown_lazy_with_link_urls(
+        text,
+        max_width,
+        visible_range,
+        config_snapshot().show_link_urls,
+    )
+}
+
+fn render_markdown_lazy_with_link_urls(
+    text: &str,
+    max_width: Option<usize>,
+    visible_range: std::ops::Range<usize>,
+    show_link_urls: bool,
+) -> Vec<Line<'static>> {
+    let text = jcode_render_core::normalize_latex_math(text);
+    let text = escape_currency_dollars(&text);
     let text = preserve_line_oriented_softbreaks(&text);
     let text = text.as_str();
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut current_spans: Vec<Span<'static>> = Vec::new();
-    let side_only = diagram_side_only();
+    let deferred_mermaid_mode = deferred_mermaid_render_context_enabled();
     let spacing_mode = effective_markdown_spacing_mode();
+    let latex_mode = config_snapshot().latex_rendering;
+    let mut latex_hint_shown = false;
     let mut centered_blocks = CenteredStructuredBlockState::default();
 
     // Style stack for nested formatting
     let mut bold = false;
     let mut italic = false;
+    // True while inside an emphasis run that opened with the reasoning sentinel.
+    // Smart-punctuation (e.g. apostrophes) splits a single reasoning line into
+    // multiple text events; only the first carries the sentinel, so we latch the
+    // dim/italic styling for the whole emphasis span.
+    let mut reasoning_emphasis = false;
     let mut strike = false;
     let mut in_code_block = false;
     let mut code_block_lang: Option<String> = None;
@@ -24,6 +46,7 @@ pub fn render_markdown_lazy(
     let mut code_block_start_line: usize = 0;
     let mut heading_level: Option<u8> = None;
     let mut blockquote_depth = 0usize;
+    let mut blockquote_starts = Vec::new();
     let mut list_stack: Vec<ListRenderState> = Vec::new();
     let mut link_targets: Vec<String> = Vec::new();
     let mut in_image = false;
@@ -37,6 +60,9 @@ pub fn render_markdown_lazy(
     let mut in_table = false;
     let mut table_row: Vec<String> = Vec::new();
     let mut table_rows: Vec<Vec<String>> = Vec::new();
+    // Per-column alignment from the delimiter row. Carried so a numeric column
+    // the author right-aligned is not silently re-read as left-aligned.
+    let mut table_alignments: Vec<jcode_render_core::Alignment> = Vec::new();
     let mut current_cell = String::new();
     let mut _is_header_row = false;
 
@@ -76,10 +102,15 @@ pub fn render_markdown_lazy(
                         _ => heading_color(),
                     };
 
+                    let underline = matches!(heading_level, Some(1) | Some(2));
                     let heading_spans: Vec<Span<'static>> = current_spans
                         .drain(..)
                         .map(|s| {
-                            Span::styled(s.content.to_string(), Style::default().fg(color).bold())
+                            let mut style = Style::default().fg(color).bold();
+                            if underline {
+                                style = style.underlined();
+                            }
+                            Span::styled(s.content.to_string(), style)
                         })
                         .collect();
                     lines.push(Line::from(heading_spans));
@@ -92,7 +123,10 @@ pub fn render_markdown_lazy(
             Event::End(TagEnd::Strong) => bold = false,
 
             Event::Start(Tag::Emphasis) => italic = true,
-            Event::End(TagEnd::Emphasis) => italic = false,
+            Event::End(TagEnd::Emphasis) => {
+                italic = false;
+                reasoning_emphasis = false;
+            }
 
             Event::Start(Tag::Strikethrough) => strike = true,
             Event::End(TagEnd::Strikethrough) => strike = false,
@@ -109,6 +143,7 @@ pub fn render_markdown_lazy(
                     ),
                 );
                 enter_centered_structured_block(&mut centered_blocks, lines.len());
+                blockquote_starts.push(lines.len());
                 blockquote_depth += 1;
             }
             Event::End(TagEnd::BlockQuote(_)) => {
@@ -122,6 +157,9 @@ pub fn render_markdown_lazy(
                         in_footnote_definition,
                     ),
                 );
+                if let Some(start) = blockquote_starts.pop() {
+                    fill_blockquote_separators(&mut lines[start..], blockquote_depth);
+                }
                 blockquote_depth = blockquote_depth.saturating_sub(1);
                 exit_centered_structured_block(&mut centered_blocks, lines.len());
                 if blockquote_depth == 0
@@ -180,6 +218,7 @@ pub fn render_markdown_lazy(
             }
             Event::End(TagEnd::Link) => {
                 if let Some(url) = link_targets.pop()
+                    && show_link_urls
                     && !url.is_empty()
                 {
                     current_spans.push(Span::styled(
@@ -361,31 +400,36 @@ pub fn render_markdown_lazy(
                 code_block_content.clear();
             }
             Event::End(TagEnd::CodeBlock) => {
-                let is_mermaid = code_block_lang
-                    .as_ref()
-                    .map(|l| mermaid::is_mermaid_lang(l))
-                    .unwrap_or(false);
+                let is_mermaid = should_render_mermaid_block(code_block_lang.as_deref());
 
                 if is_mermaid {
-                    if !mermaid_should_register_active() && !mermaid::image_protocol_available() {
-                        lines.push(mermaid_sidebar_placeholder(
-                            "↗ mermaid diagram (image protocols unavailable)",
-                        ));
-                        continue;
-                    }
                     let terminal_width = max_width.and_then(|w| u16::try_from(w).ok());
-                    let result = if mermaid_should_register_active() {
-                        mermaid::render_mermaid_sized(&code_block_content, terminal_width)
+                    let result = if deferred_mermaid_mode {
+                        mermaid::render_mermaid_deferred_with_registration(
+                            &code_block_content,
+                            terminal_width,
+                            mermaid_should_register_active(),
+                        )
+                    } else if mermaid_should_register_active() {
+                        Some(mermaid::render_mermaid_sized(
+                            &code_block_content,
+                            terminal_width,
+                        ))
                     } else {
-                        mermaid::render_mermaid_untracked(&code_block_content, terminal_width)
+                        Some(mermaid::render_mermaid_untracked(
+                            &code_block_content,
+                            terminal_width,
+                        ))
                     };
                     match result {
-                        mermaid::RenderResult::Image { .. } if side_only => {
-                            lines.push(mermaid_sidebar_placeholder("↗ mermaid diagram (sidebar)"));
-                        }
-                        other => {
+                        Some(other) => {
                             let mermaid_lines = mermaid::result_to_lines(other, max_width);
                             lines.extend(mermaid_lines);
+                        }
+                        None => {
+                            lines.push(mermaid_sidebar_placeholder(
+                                MERMAID_PENDING_PLACEHOLDER_TEXT,
+                            ));
                         }
                     }
                 } else {
@@ -484,12 +528,25 @@ pub fn render_markdown_lazy(
                     continue;
                 }
                 if in_table {
-                    current_cell.push('$');
-                    current_cell.push_str(&math);
-                    current_cell.push('$');
+                    match latex_mode {
+                        LatexRenderingMode::None => current_cell.push_str(&format!("${math}$")),
+                        LatexRenderingMode::Unicode | LatexRenderingMode::Image => {
+                            current_cell.push_str(&jcode_render_core::render_inline_latex(&math));
+                        }
+                    }
                 } else {
                     ensure_blockquote_prefix(&mut current_spans, blockquote_depth);
-                    current_spans.push(math_inline_span(&math));
+                    // Inline math must stay inline with the surrounding
+                    // sentence: image rendering is block-level, so even in
+                    // Image mode use the Unicode span. Standalone `$...$`
+                    // lines are already promoted to display math during
+                    // preprocessing and take the image path there.
+                    match latex_mode {
+                        LatexRenderingMode::None => current_spans.push(raw_math_inline_span(&math)),
+                        LatexRenderingMode::Unicode | LatexRenderingMode::Image => {
+                            current_spans.push(math_inline_span(&math));
+                        }
+                    }
                 }
             }
 
@@ -511,15 +568,39 @@ pub fn render_markdown_lazy(
                     ),
                 );
                 if in_table {
-                    current_cell.push_str("$$");
-                    current_cell.push_str(&math);
-                    current_cell.push_str("$$");
+                    match latex_mode {
+                        LatexRenderingMode::None => current_cell.push_str(&format!("$${math}$$")),
+                        LatexRenderingMode::Unicode | LatexRenderingMode::Image => {
+                            current_cell.push_str(&jcode_render_core::render_inline_latex(&math));
+                        }
+                    }
                 } else {
                     let block_start = lines.len();
-                    for line in math_display_lines(&math) {
+                    let mut toolchain_fallback = false;
+                    let rendered = match latex_mode {
+                        LatexRenderingMode::None => raw_math_display_lines(&math),
+                        LatexRenderingMode::Unicode => math_display_lines(&math),
+                        LatexRenderingMode::Image
+                            if blockquote_depth == 0
+                                && !in_definition_list
+                                && !in_footnote_definition =>
+                        {
+                            // Strip Markdown container indentation before the
+                            // graphical renderer sees the TeX source.
+                            latex_image_lines(math.trim(), true, max_width).unwrap_or_else(|| {
+                                toolchain_fallback = true;
+                                math_display_lines(&math)
+                            })
+                        }
+                        LatexRenderingMode::Image => math_display_lines(&math),
+                    };
+                    for line in rendered {
                         lines.push(with_blockquote_prefix(line, blockquote_depth));
                     }
-                    record_centered_standalone_block(
+                    if toolchain_fallback {
+                        push_latex_install_hint_if_needed(&mut lines, &mut latex_hint_shown);
+                    }
+                    record_centered_independent_block(
                         &mut centered_blocks,
                         block_start,
                         lines.len(),
@@ -548,7 +629,24 @@ pub fn render_markdown_lazy(
                 } else {
                     let is_thinking_duration =
                         text.starts_with("Thought for ") && text.ends_with('s');
-                    let mut style = if is_thinking_duration {
+                    // The sentinel can appear at the start and/or end of the line
+                    // (and smart-punctuation may split it across events), so latch
+                    // on its presence anywhere and strip every occurrence.
+                    let has_sentinel = text.contains(crate::REASONING_SENTINEL);
+                    if has_sentinel {
+                        // Latch for the rest of this emphasis span so smart-
+                        // punctuation splits keep the dim/italic styling.
+                        reasoning_emphasis = true;
+                    }
+                    let is_reasoning = reasoning_emphasis;
+                    let stripped;
+                    let text: &str = if has_sentinel {
+                        stripped = text.replace(crate::REASONING_SENTINEL, "");
+                        &stripped
+                    } else {
+                        &text
+                    };
+                    let mut style = if is_thinking_duration || is_reasoning {
                         Style::default().fg(md_dim_color()).italic()
                     } else {
                         match (bold, italic) {
@@ -568,7 +666,20 @@ pub fn render_markdown_lazy(
                 if in_image {
                     image_alt.push(' ');
                 } else if !in_code_block {
-                    current_spans.push(Span::raw(" "));
+                    if blockquote_depth > 0 {
+                        flush_current_line_with_alignment(
+                            &mut lines,
+                            &mut current_spans,
+                            structured_markdown_alignment(
+                                blockquote_depth,
+                                &list_stack,
+                                in_definition_list,
+                                in_footnote_definition,
+                            ),
+                        );
+                    } else {
+                        current_spans.push(Span::raw(" "));
+                    }
                 }
             }
             Event::HardBreak => {
@@ -606,7 +717,7 @@ pub fn render_markdown_lazy(
                     Line::from(rule).left_aligned(),
                     blockquote_depth,
                 ));
-                record_centered_standalone_block(&mut centered_blocks, block_start, lines.len());
+                record_centered_independent_block(&mut centered_blocks, block_start, lines.len());
                 if blockquote_depth == 0
                     && list_stack.is_empty()
                     && !in_definition_list
@@ -636,7 +747,7 @@ pub fn render_markdown_lazy(
                         blockquote_depth,
                     ));
                 }
-                record_centered_standalone_block(&mut centered_blocks, block_start, lines.len());
+                record_centered_independent_block(&mut centered_blocks, block_start, lines.len());
                 if blockquote_depth == 0
                     && list_stack.is_empty()
                     && !in_definition_list
@@ -750,7 +861,15 @@ pub fn render_markdown_lazy(
                 );
             }
 
-            Event::Start(Tag::Table(_)) => {
+            Event::Start(Tag::Table(ref aligns)) => {
+                table_alignments = aligns
+                    .iter()
+                    .map(|align| match align {
+                        pulldown_cmark::Alignment::Right => jcode_render_core::Alignment::Right,
+                        pulldown_cmark::Alignment::Center => jcode_render_core::Alignment::Center,
+                        _ => jcode_render_core::Alignment::Left,
+                    })
+                    .collect();
                 flush_current_line_with_alignment(
                     &mut lines,
                     &mut current_spans,
@@ -767,7 +886,7 @@ pub fn render_markdown_lazy(
             }
             Event::End(TagEnd::Table) => {
                 if !table_rows.is_empty() {
-                    let rendered = render_table(&table_rows, max_width);
+                    let rendered = render_table_aligned(&table_rows, max_width, &table_alignments);
                     lines.extend(rendered);
                     exit_centered_structured_block(&mut centered_blocks, lines.len());
                     if blockquote_depth == 0
@@ -862,4 +981,39 @@ pub fn render_markdown_lazy(
     }
 
     lines
+}
+
+#[cfg(test)]
+mod link_url_tests {
+    use super::*;
+
+    #[test]
+    fn lazy_link_urls_are_opt_in_and_preserve_labels() {
+        let markdown = "[docs](https://example.com) and [empty]()";
+        for enabled in [false, true] {
+            let lines = render_markdown_lazy_with_link_urls(markdown, Some(120), 0..100, enabled);
+            let text = lines
+                .iter()
+                .map(Line::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let expected = if enabled {
+                "docs (https://example.com) and empty"
+            } else {
+                "docs and empty"
+            };
+            assert_eq!(text.trim(), expected);
+            assert!(lines.iter().flat_map(|line| &line.spans).any(|span| {
+                span.content == "docs"
+                    && span.style.fg == Some(link_fg())
+                    && span.style.add_modifier.contains(Modifier::UNDERLINED)
+            }));
+        }
+        let default_lines = render_markdown_lazy(markdown, Some(120), 0..100);
+        assert!(
+            !default_lines
+                .iter()
+                .any(|line| line.to_string().contains("https://"))
+        );
+    }
 }

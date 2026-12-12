@@ -9,7 +9,7 @@ use crate::config::{
 };
 use crate::provider_catalog::{
     api_base_uses_localhost, is_safe_env_file_name, is_safe_env_key_name, normalize_api_base,
-    resolve_login_provider, save_env_value_to_env_file,
+    resolve_login_provider, save_named_api_key,
 };
 
 #[derive(Debug)]
@@ -149,7 +149,7 @@ pub(crate) fn configure_provider_profile(
         api_key_env.as_deref(),
         env_file.as_deref(),
     ) {
-        save_env_value_to_env_file(env_key, file_name, Some(key))?;
+        save_named_api_key(file_name, env_key, key)?;
     }
     let api_key_stored = api_key.is_some() && env_file.is_some();
 
@@ -167,6 +167,7 @@ pub(crate) fn configure_provider_profile(
                 .map(ToString::to_string),
             _ => None,
         },
+        headers: std::collections::BTreeMap::new(),
         api_key_env: api_key_env.clone(),
         api_key: None,
         env_file: env_file.clone(),
@@ -177,9 +178,14 @@ pub(crate) fn configure_provider_profile(
         allow_provider_pinning: options.provider_routing,
         models: vec![NamedProviderModelConfig {
             id: model.clone(),
+            reasoning: None,
+            reasoning_effort: None,
             context_window: options.context_window,
             input: Vec::new(),
         }],
+        extra_body: None,
+        supports_reasoning_effort: None,
+        disable_reasoning_heuristics: false,
     };
 
     let config_path = Config::path().ok_or_else(|| anyhow::anyhow!("No config path"))?;
@@ -267,7 +273,9 @@ fn validate_profile_name(raw: &str) -> Result<String> {
         anyhow::bail!("provider profile name must be at most 64 characters");
     }
     let mut chars = name.chars();
-    let first = chars.next().unwrap();
+    let Some(first) = chars.next() else {
+        anyhow::bail!("provider profile name cannot be empty");
+    };
     if !first.is_ascii_alphanumeric() {
         anyhow::bail!("provider profile name must start with a letter or number");
     }
@@ -577,7 +585,12 @@ fn auth_label(auth: &NamedProviderAuth) -> &'static str {
 }
 
 fn toml_quote(value: &str) -> String {
-    serde_json::to_string(value).expect("string serialization cannot fail")
+    serde_json::to_string(value).unwrap_or_else(|error| {
+        crate::logging::warn(&format!(
+            "failed to quote provider config string with serde_json: {error}"
+        ));
+        format!("\"{}\"", value.escape_default())
+    })
 }
 
 fn shell_quote(value: &str) -> String {
@@ -607,13 +620,13 @@ mod tests {
 
     impl EnvVarGuard {
         fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
-            let previous = std::env::var_os(key);
+            let previous = jcode_env::var_os(key);
             crate::env::set_var(key, value);
             Self { key, previous }
         }
 
         fn remove(key: &'static str) -> Self {
-            let previous = std::env::var_os(key);
+            let previous = jcode_env::var_os(key);
             crate::env::remove_var(key);
             Self { key, previous }
         }

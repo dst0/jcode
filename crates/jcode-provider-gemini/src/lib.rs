@@ -1,10 +1,21 @@
+#![deny(unsafe_code)]
 use anyhow::Result;
+use jcode_message_types::{ContentBlock, Message, Role, ToolCall, ToolDefinition};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::HashSet;
 
-pub const DEFAULT_MODEL: &str = "gemini-2.5-pro";
+pub mod interactions;
+pub mod stream;
+
+// Non-dated server-side alias: always resolves to the newest stable pro
+// model, so the default can never go stale or 404 into a downgrade chain
+// (2026-09-19: a transient NOT_FOUND on gemini-3.1-pro-preview silently
+// pinned every session to gemini-2.5-pro for days).
+pub const DEFAULT_MODEL: &str = "gemini-pro-latest";
 pub const AVAILABLE_MODELS: &[&str] = &[
+    "gemini-pro-latest",
+    "gemini-flash-latest",
     "gemini-3.1-pro-preview",
     "gemini-3-pro-preview",
     "gemini-3-flash-preview",
@@ -15,6 +26,7 @@ pub const AVAILABLE_MODELS: &[&str] = &[
     "gemini-1.5-flash",
 ];
 pub const FALLBACK_MODELS: &[&str] = &[
+    "gemini-pro-latest",
     "gemini-3.1-pro-preview",
     "gemini-3-pro-preview",
     "gemini-2.5-pro",
@@ -24,6 +36,10 @@ pub const FALLBACK_MODELS: &[&str] = &[
 ];
 pub const CODE_ASSIST_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com";
 pub const CODE_ASSIST_API_VERSION: &str = "v1internal";
+/// Official Gemini Developer API (Google AI Studio) endpoint. Used when an API
+/// key is configured instead of OAuth Code Assist credentials.
+pub const GEMINI_API_ENDPOINT: &str = "https://generativelanguage.googleapis.com";
+pub const GEMINI_API_VERSION: &str = "v1beta";
 pub const USER_TIER_FREE: &str = "free-tier";
 pub const USER_TIER_LEGACY: &str = "legacy-tier";
 
@@ -133,6 +149,206 @@ pub struct CodeAssistGenerateRequest {
     pub request: VertexGenerateContentRequest,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiGenerationConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_config: Option<GeminiThinkingConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiThinkingConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_thoughts: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+}
+
+/// Progressive fallback level for requesting Gemini thought summaries.
+///
+/// On Antigravity (Cloud Code), Gemini 2.5/3.x Flash models default their
+/// thinking budget to `0` when `thinkingConfig` sets only `includeThoughts`,
+/// emitting empty thought parts and zero thought tokens unless a dynamic
+/// budget (`thinkingBudget: -1`) or explicit `thinkingLevel` is supplied.
+/// If a backend rejects `thinkingBudget`/`thinkingLevel`, callers downgrade to
+/// `IncludeThoughtsOnly`, and finally to `Disabled` if `thinkingConfig` itself
+/// is unsupported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeminiThinkingRequestMode {
+    Full,
+    IncludeThoughtsOnly,
+    Disabled,
+}
+
+impl GeminiThinkingRequestMode {
+    /// Step down to a less strict thinking configuration after a backend 400
+    /// rejecting the current `thinkingConfig` for `model`.
+    ///
+    /// When the backend specifically rejects `thinkingBudget` or
+    /// `thinkingLevel`, downgrade from `Full` to `IncludeThoughtsOnly` so
+    /// thought summaries remain enabled. When the backend rejects
+    /// `thinkingConfig` / `includeThoughts` / thinking as a whole, jump
+    /// straight to `Disabled` without an extra round-trip.
+    pub fn downgrade_for_error(self, model: &str, error_message: &str) -> Option<Self> {
+        if !is_thinking_config_rejected_error(error_message) {
+            return None;
+        }
+        let lowered = error_message.to_ascii_lowercase();
+        let budget_or_level_only = (lowered.contains("thinking_budget")
+            || lowered.contains("thinkingbudget")
+            || lowered.contains("thinking_level")
+            || lowered.contains("thinkinglevel"))
+            && !lowered.contains("thinking_config")
+            && !lowered.contains("thinkingconfig")
+            && !lowered.contains("include_thoughts")
+            && !lowered.contains("includethoughts")
+            && !lowered.contains("thinking is not supported")
+            && !lowered.contains("thinking mode is not supported");
+        match self {
+            Self::Full => {
+                if budget_or_level_only {
+                    let full = build_generation_config_for_thoughts_with_mode(model, Self::Full);
+                    let only = build_generation_config_for_thoughts_with_mode(
+                        model,
+                        Self::IncludeThoughtsOnly,
+                    );
+                    if full == only {
+                        Some(Self::Disabled)
+                    } else {
+                        Some(Self::IncludeThoughtsOnly)
+                    }
+                } else {
+                    Some(Self::Disabled)
+                }
+            }
+            Self::IncludeThoughtsOnly => Some(Self::Disabled),
+            Self::Disabled => None,
+        }
+    }
+}
+
+fn explicit_gemini_thinking_level(lower_model: &str) -> Option<&'static str> {
+    if lower_model.ends_with("-minimal") {
+        Some("MINIMAL")
+    } else if lower_model.ends_with("-low") {
+        Some("LOW")
+    } else if lower_model.ends_with("-medium") {
+        Some("MEDIUM")
+    } else if lower_model.ends_with("-high") {
+        Some("HIGH")
+    } else {
+        None
+    }
+}
+
+/// Whether `model` accepts `generationConfig.thinkingConfig.includeThoughts`.
+///
+/// Gemini 2.5+ (including 3.x, 4.x, future generations, and `-latest` aliases)
+/// and Antigravity's hosted Claude / GPT-OSS routes accept `includeThoughts`
+/// and stream `thought: true` parts when enabled. Older Gemini 1.x / 2.0
+/// non-thinking models and non-text media/embedding models reject
+/// `thinkingConfig` with HTTP 400.
+pub fn model_supports_thought_summaries(model: &str) -> bool {
+    let lower = model
+        .trim()
+        .trim_start_matches("models/")
+        .to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.contains("embedding")
+        || lower.contains("-tts")
+        || lower.contains("-image")
+        || lower.starts_with("imagen")
+        || lower.starts_with("veo")
+        || lower.starts_with("aqa")
+    {
+        return false;
+    }
+    if lower.starts_with("gemini-") {
+        if lower.contains("thinking") {
+            return true;
+        }
+        if lower.starts_with("gemini-1.")
+            || lower.starts_with("gemini-1-")
+            || lower.starts_with("gemini-2.0")
+        {
+            return false;
+        }
+        return true;
+    }
+    true
+}
+
+/// Build `generationConfig` requesting thought summaries for `model` at the
+/// given fallback `mode`, or `None` when disabled/unsupported.
+pub fn build_generation_config_for_thoughts_with_mode(
+    model: &str,
+    mode: GeminiThinkingRequestMode,
+) -> Option<GeminiGenerationConfig> {
+    if mode == GeminiThinkingRequestMode::Disabled || !model_supports_thought_summaries(model) {
+        return None;
+    }
+    let lower = model
+        .trim()
+        .trim_start_matches("models/")
+        .to_ascii_lowercase();
+    let thinking_config = match mode {
+        GeminiThinkingRequestMode::Full if lower.starts_with("gemini-") => {
+            if let Some(level) = explicit_gemini_thinking_level(&lower) {
+                GeminiThinkingConfig {
+                    include_thoughts: Some(true),
+                    thinking_budget: None,
+                    thinking_level: Some(level.to_string()),
+                }
+            } else {
+                GeminiThinkingConfig {
+                    include_thoughts: Some(true),
+                    thinking_budget: Some(-1),
+                    thinking_level: None,
+                }
+            }
+        }
+        GeminiThinkingRequestMode::Full | GeminiThinkingRequestMode::IncludeThoughtsOnly => {
+            GeminiThinkingConfig {
+                include_thoughts: Some(true),
+                thinking_budget: None,
+                thinking_level: None,
+            }
+        }
+        GeminiThinkingRequestMode::Disabled => unreachable!(),
+    };
+    Some(GeminiGenerationConfig {
+        thinking_config: Some(thinking_config),
+    })
+}
+
+/// Build `generationConfig` requesting thought summaries when supported by
+/// `model`, or `None` when the model does not support `thinkingConfig`.
+pub fn build_generation_config_for_thoughts(model: &str) -> Option<GeminiGenerationConfig> {
+    build_generation_config_for_thoughts_with_mode(model, GeminiThinkingRequestMode::Full)
+}
+
+/// Whether an HTTP error indicates the backend rejected `thinkingConfig` /
+/// `includeThoughts` / `thinkingBudget` / `thinkingLevel` for this model, so
+/// the caller can safely downgrade or omit `generationConfig`.
+pub fn is_thinking_config_rejected_error(message: &str) -> bool {
+    let lowered = message.to_ascii_lowercase();
+    lowered.contains("thinking_config")
+        || lowered.contains("thinkingconfig")
+        || lowered.contains("include_thoughts")
+        || lowered.contains("includethoughts")
+        || lowered.contains("thinking_budget")
+        || lowered.contains("thinkingbudget")
+        || lowered.contains("thinking_level")
+        || lowered.contains("thinkinglevel")
+        || lowered.contains("thinking is not supported")
+        || lowered.contains("thinking mode is not supported")
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VertexGenerateContentRequest {
@@ -143,13 +359,22 @@ pub struct VertexGenerateContentRequest {
     pub tools: Option<Vec<GeminiTool>>,
     #[serde(rename = "toolConfig", skip_serializing_if = "Option::is_none")]
     pub tool_config: Option<GeminiToolConfig>,
+    #[serde(rename = "generationConfig", skip_serializing_if = "Option::is_none")]
+    pub generation_config: Option<GeminiGenerationConfig>,
     #[serde(rename = "session_id", skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeminiContent {
+    // Requests always set `role` (see `build_contents`), but `generateContent`
+    // responses occasionally omit it on a candidate's `content` (observed on
+    // Antigravity/Cloud Code Gemini-3 turns). The response-side value is never
+    // read, so default it rather than failing the whole decode with
+    // "missing field `role`".
+    #[serde(default)]
     pub role: String,
+    #[serde(default)]
     pub parts: Vec<GeminiPart>,
 }
 
@@ -158,12 +383,27 @@ pub struct GeminiContent {
 pub struct GeminiPart {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Whether this part contains model thought summaries rather than answer text.
+    /// Returned when `generationConfig.thinkingConfig.includeThoughts` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inline_data: Option<InlineData>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function_call: Option<GeminiFunctionCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function_response: Option<GeminiFunctionResponse>,
+    /// Gemini 3 thought signature for this part. Must be replayed verbatim on
+    /// the `functionCall` part in later turns or the Cloud Code backend rejects
+    /// the request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
+}
+
+impl GeminiPart {
+    pub fn is_thought(&self) -> bool {
+        self.thought == Some(true)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,6 +428,264 @@ pub struct GeminiFunctionResponse {
     pub response: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+}
+
+pub fn build_system_instruction(system: &str) -> Option<GeminiContent> {
+    let trimmed = system.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(GeminiContent {
+            role: "user".to_string(),
+            parts: vec![GeminiPart {
+                text: Some(trimmed.to_string()),
+                ..Default::default()
+            }],
+        })
+    }
+}
+
+/// Prevention guidance appended to the Gemini system prompt when tools are
+/// advertised. Gemini-3 "thinking" models intermittently emit Python-style
+/// pseudo-code (e.g. `print(default_api.read(...))`) instead of a clean
+/// `functionCall`, which the backend rejects with `MALFORMED_FUNCTION_CALL` and
+/// empty content. Explicitly forbidding code/namespaces measurably reduces that
+/// failure mode at no latency cost (see the Gemini function-calling guidance and
+/// field reports of this exact behavior).
+const GEMINI_FUNCTION_CALL_GUARD: &str = "\n\n## Function calling\n\
+     - When you call a tool, emit a native function call, not code. Never write \
+     Python (or any language) that calls the tool, and never wrap a call in \
+     print(...) or a code block.\n\
+     - Use the function name exactly as defined. Do not prepend `default_api.` \
+     or any other namespace to the function name.";
+
+/// Build the Gemini `system_instruction`, appending [`GEMINI_FUNCTION_CALL_GUARD`]
+/// when tools are advertised so the model is steered away from the
+/// `MALFORMED_FUNCTION_CALL` pseudo-code failure mode.
+pub fn build_system_instruction_with_tool_guard(
+    system: &str,
+    has_tools: bool,
+) -> Option<GeminiContent> {
+    if !has_tools {
+        return build_system_instruction(system);
+    }
+    let mut combined = system.trim().to_string();
+    combined.push_str(GEMINI_FUNCTION_CALL_GUARD);
+    build_system_instruction(&combined)
+}
+
+pub fn build_contents(messages: &[Message]) -> Vec<GeminiContent> {
+    build_contents_with_signature_policy(messages, SignaturePolicy::ReplayCarriedForward)
+}
+
+/// How [`build_contents_with_signature_policy`] handles Gemini-3 function-call
+/// `thoughtSignature` replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignaturePolicy {
+    /// Normal path: replay each call's own signature, carrying the most recent
+    /// real signature forward onto calls that lack one.
+    ReplayCarriedForward,
+    /// Recovery path for a `missing a thought_signature` 400. The backend has
+    /// told us it will not accept this history's function-call parts, so
+    /// downgrade every tool call and tool result to plain text. This loses the
+    /// structured form but keeps the conversation's *content*, turning a hard
+    /// dead-end into a turn that completes.
+    DowngradeToolCallsToText,
+}
+
+/// Whether a provider error body is the Cloud Code / Antigravity backend
+/// rejecting a turn because its function calls lack a usable thought signature.
+pub fn is_missing_thought_signature_error(message: &str) -> bool {
+    let lowered = message.to_ascii_lowercase();
+    lowered.contains("thought_signature") || lowered.contains("thoughtsignature")
+}
+
+pub fn build_contents_with_signature_policy(
+    messages: &[Message],
+    policy: SignaturePolicy,
+) -> Vec<GeminiContent> {
+    // Gemini-3 attaches an opaque `thoughtSignature` to function-call parts, and
+    // the Cloud Code / Antigravity backend rejects an assistant turn whose
+    // function calls are ALL unsigned with `Function call is missing a
+    // thought_signature in functionCall parts` (HTTP 400, issue #339). This
+    // happens because:
+    //   * a parallel multi-call turn only signs its FIRST call (siblings persist
+    //     unsigned), and
+    //   * locally synthesized tool calls (batch sub-calls, manual tool use,
+    //     auto-poke continuations, recovery) and pre-signature/imported sessions
+    //     carry no signature at all.
+    //
+    // Live-verified backend rule: a turn is accepted as long as *at least one*
+    // of its function calls carries a (valid) signature; a fully-unsigned turn
+    // 400s. All calls in a session share the same opaque reasoning channel and
+    // the backend accepts a previously-emitted signature replayed on later
+    // calls, so we carry the most recent real signature forward across the whole
+    // conversation onto any function call that lacks one. This keeps multi-call
+    // turns and synthesized/imported histories replayable instead of hard-failing.
+    let mut last_signature: Option<String> = None;
+    messages
+        .iter()
+        .filter_map(|message| {
+            let role = match message.role {
+                Role::User => "user",
+                Role::Assistant => "model",
+            };
+            let mut parts = Vec::new();
+            for block in &message.content {
+                match block {
+                    ContentBlock::Text { text, .. } => {
+                        parts.push(GeminiPart {
+                            text: Some(text.clone()),
+                            ..Default::default()
+                        });
+                    }
+                    ContentBlock::Reasoning { .. }
+                    | ContentBlock::ReasoningTrace { .. }
+                    | ContentBlock::AnthropicThinking { .. }
+                    | ContentBlock::OpenAIReasoning { .. } => {}
+                    ContentBlock::ToolUse {
+                        id,
+                        name,
+                        input,
+                        thought_signature,
+                    } => {
+                        if policy == SignaturePolicy::DowngradeToolCallsToText {
+                            // The backend rejected this history's function-call
+                            // parts. Preserve the call as readable text so the
+                            // model keeps its context instead of 400ing forever.
+                            parts.push(GeminiPart {
+                                text: Some(format!(
+                                    "[previous tool call] {name}({})",
+                                    ToolCall::input_as_object(input)
+                                )),
+                                ..Default::default()
+                            });
+                            continue;
+                        }
+                        let own_signature = thought_signature
+                            .as_ref()
+                            .filter(|sig| !sig.is_empty())
+                            .cloned();
+                        if own_signature.is_some() {
+                            last_signature = own_signature.clone();
+                        }
+                        let signature = own_signature.or_else(|| last_signature.clone());
+                        parts.push(GeminiPart {
+                            function_call: Some(GeminiFunctionCall {
+                                name: name.clone(),
+                                args: ToolCall::input_as_object(input),
+                                id: Some(id.clone()),
+                            }),
+                            thought_signature: signature,
+                            ..Default::default()
+                        });
+                    }
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } => {
+                        if policy == SignaturePolicy::DowngradeToolCallsToText {
+                            // A `functionResponse` with no matching signed
+                            // `functionCall` is also rejected, so downgrade it too.
+                            let label = if is_error.unwrap_or(false) {
+                                "previous tool error"
+                            } else {
+                                "previous tool result"
+                            };
+                            parts.push(GeminiPart {
+                                text: Some(format!(
+                                    "[{label}] {}: {content}",
+                                    tool_name_from_tool_result(tool_use_id, messages)
+                                )),
+                                ..Default::default()
+                            });
+                            continue;
+                        }
+                        parts.push(GeminiPart {
+                            function_response: Some(GeminiFunctionResponse {
+                                name: tool_name_from_tool_result(tool_use_id, messages),
+                                response: if is_error.unwrap_or(false) {
+                                    json!({ "error": content })
+                                } else {
+                                    json!({ "content": content })
+                                },
+                                id: Some(tool_use_id.clone()),
+                            }),
+                            ..Default::default()
+                        });
+                    }
+                    ContentBlock::Image { media_type, data } => {
+                        parts.push(GeminiPart {
+                            inline_data: Some(InlineData {
+                                mime_type: media_type.clone(),
+                                data: data.clone(),
+                            }),
+                            ..Default::default()
+                        });
+                    }
+                    ContentBlock::OpenAICompaction { .. }
+                    | ContentBlock::ToolReference { .. }
+                    | ContentBlock::ProviderNative { .. } => {}
+                }
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(GeminiContent {
+                    role: role.to_string(),
+                    parts,
+                })
+            }
+        })
+        .collect()
+}
+
+fn tool_name_from_tool_result(tool_use_id: &str, messages: &[Message]) -> String {
+    for message in messages.iter().rev() {
+        for block in &message.content {
+            if let ContentBlock::ToolUse { id, name, .. } = block
+                && id == tool_use_id
+            {
+                return name.clone();
+            }
+        }
+    }
+    "tool".to_string()
+}
+
+pub fn build_tools(tools: &[ToolDefinition]) -> Option<Vec<GeminiTool>> {
+    if tools.is_empty() {
+        return None;
+    }
+
+    Some(vec![GeminiTool {
+        function_declarations: tools
+            .iter()
+            .map(|tool| GeminiFunctionDeclaration {
+                name: tool.name.clone(),
+                // Prompt-visible. Approximate token cost for this field:
+                // tool.description_token_estimate().
+                description: tool.description.clone(),
+                parameters: gemini_compatible_schema(&tool.input_schema),
+            })
+            .collect(),
+    }])
+}
+
+/// Normalize a tool-parameter schema for Gemini `generateContent`, which
+/// accepts only an OpenAPI 3.0 subset and rejects the whole request with
+/// HTTP 400 ("Unknown name ... Cannot find field") over a single draft-style
+/// keyword anywhere in any tool.
+///
+/// The accepted subset, the recursion, and the structural rewrites (dangling
+/// `required` pruning for #655, `const` -> `enum`) all live in
+/// `jcode-schema-dialect` so that every provider shares one implementation and
+/// one set of regression tests. See that crate's docs for why this is an
+/// allow-list: a deny-list can only contain keywords that have already taken
+/// the provider down for somebody.
+pub fn gemini_compatible_schema(schema: &Value) -> Value {
+    jcode_schema_dialect::normalize(schema, &jcode_schema_dialect::registry::GEMINI)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -227,12 +725,28 @@ pub struct CodeAssistGenerateResponse {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VertexGenerateContentResponse {
+    /// Actual upstream model identifier, when supplied by the response.
+    #[serde(default)]
+    pub model_version: Option<String>,
     #[serde(default)]
     pub candidates: Option<Vec<GeminiCandidate>>,
     #[serde(default)]
     pub prompt_feedback: Option<GeminiPromptFeedback>,
     #[serde(default)]
     pub usage_metadata: Option<GeminiUsageMetadata>,
+}
+
+impl CodeAssistGenerateResponse {
+    /// Never infer attribution from a requested model or a catalog alias.
+    pub fn resolved_model_event(&self) -> Option<jcode_message_types::StreamEvent> {
+        let model = self.response.as_ref()?.model_version.as_ref()?;
+        if model.trim().is_empty() {
+            return None;
+        }
+        Some(jcode_message_types::StreamEvent::ResolvedModel {
+            model: model.clone(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -261,9 +775,32 @@ pub struct GeminiUsageMetadata {
     #[serde(default)]
     pub prompt_token_count: Option<u64>,
     #[serde(default)]
+    pub tool_use_prompt_token_count: Option<u64>,
+    #[serde(default)]
     pub candidates_token_count: Option<u64>,
     #[serde(default)]
+    pub thoughts_token_count: Option<u64>,
+    #[serde(default)]
     pub cached_content_token_count: Option<u64>,
+}
+
+impl GeminiUsageMetadata {
+    /// Tool-use prompts are input tokens, separate from the ordinary prompt.
+    pub fn input_token_count(&self) -> Option<u64> {
+        match (self.prompt_token_count, self.tool_use_prompt_token_count) {
+            (Some(prompt), Some(tool_use)) => Some(prompt.saturating_add(tool_use)),
+            (prompt, tool_use) => prompt.or(tool_use),
+        }
+    }
+
+    /// Billable output includes candidates and thinking tokens.
+    /// Do not infer output from totalTokenCount, which includes tool-use prompts.
+    pub fn output_token_count(&self) -> Option<u64> {
+        match (self.candidates_token_count, self.thoughts_token_count) {
+            (Some(candidates), Some(thoughts)) => Some(candidates.saturating_add(thoughts)),
+            (candidates, thoughts) => candidates.or(thoughts),
+        }
+    }
 }
 
 pub fn gemini_fallback_models(current_model: &str) -> Vec<&'static str> {
@@ -275,9 +812,9 @@ pub fn gemini_fallback_models(current_model: &str) -> Vec<&'static str> {
 }
 
 pub fn google_cloud_project_from_env() -> Option<String> {
-    std::env::var("GOOGLE_CLOUD_PROJECT")
+    jcode_env::var("GOOGLE_CLOUD_PROJECT")
         .ok()
-        .or_else(|| std::env::var("GOOGLE_CLOUD_PROJECT_ID").ok())
+        .or_else(|| jcode_env::var("GOOGLE_CLOUD_PROJECT_ID").ok())
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
 }
@@ -378,6 +915,34 @@ pub fn validate_load_code_assist_response(res: &LoadCodeAssistResponse) -> Resul
     Ok(())
 }
 
+/// Message shown when Google refuses Code Assist for individuals and points the
+/// user at Antigravity instead.
+pub const CODE_ASSIST_INDIVIDUALS_RETIRED_HINT: &str = "Google no longer serves Gemini Code Assist for individuals to third-party clients. Personal Google accounts (including Google AI Pro/Ultra) should run `jcode login --provider antigravity`. For Gemini API access, run `jcode login --provider gemini` and choose the API key option. Paid Code Assist (Standard/Enterprise) users can set GOOGLE_CLOUD_PROJECT.";
+
+/// Detects the `UNSUPPORTED_CLIENT` rejection of the individuals free tier.
+/// Without an explicit Cloud project, the remaining paid tier cannot be
+/// onboarded, so fail early with a helpful hint instead of an opaque error.
+pub fn retired_individual_tier_error(
+    res: &LoadCodeAssistResponse,
+    has_cloud_project: bool,
+) -> Option<anyhow::Error> {
+    if res.current_tier.is_some() || has_cloud_project {
+        return None;
+    }
+    let tier = res
+        .ineligible_tiers
+        .as_ref()?
+        .iter()
+        .find(|tier| tier.reason_code.as_deref() == Some("UNSUPPORTED_CLIENT"))?;
+    let reason = tier
+        .reason_message
+        .as_deref()
+        .unwrap_or("This client is no longer supported for Gemini Code Assist for individuals");
+    Some(anyhow::anyhow!(
+        "{reason}\n{CODE_ASSIST_INDIVIDUALS_RETIRED_HINT}"
+    ))
+}
+
 pub fn ineligible_or_project_error(res: &LoadCodeAssistResponse) -> anyhow::Error {
     if let Some(reasons) = res
         .ineligible_tiers
@@ -415,45 +980,5 @@ pub fn choose_onboard_tier(res: &LoadCodeAssistResponse) -> GeminiUserTier {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn fallback_models_skip_current_model() {
-        assert_eq!(
-            gemini_fallback_models("gemini-2.5-flash"),
-            vec![
-                "gemini-3.1-pro-preview",
-                "gemini-3-pro-preview",
-                "gemini-2.5-pro",
-                "gemini-3-flash-preview",
-                "gemini-2.0-flash",
-            ]
-        );
-    }
-
-    #[test]
-    fn extract_gemini_model_ids_discovers_nested_models() {
-        let response = json!({
-            "routing": {
-                "manual": {
-                    "models": [
-                        {"id": "gemini-3-pro-preview"},
-                        {"name": "gemini-3.1-pro-preview"}
-                    ]
-                },
-                "auto": ["gemini-3-flash-preview", "not-a-model"]
-            }
-        });
-
-        assert_eq!(
-            extract_gemini_model_ids(&response),
-            vec![
-                "gemini-3.1-pro-preview".to_string(),
-                "gemini-3-pro-preview".to_string(),
-                "gemini-3-flash-preview".to_string(),
-            ]
-        );
-    }
-}
+#[path = "gemini_tests.rs"]
+mod tests;

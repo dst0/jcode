@@ -1,16 +1,78 @@
 #![cfg_attr(test, allow(clippy::await_holding_lock))]
 
 use anyhow::Result;
+use std::path::PathBuf;
 
 use crate::{build, logging, session, startup_profile};
 
 use super::output;
 use super::provider_init::ProviderChoice;
 
-pub const CLIENT_SELFDEV_ENV: &str = "JCODE_CLIENT_SELFDEV_MODE";
+pub use jcode_selfdev_types::CLIENT_SELFDEV_ENV;
+pub use jcode_selfdev_types::client_selfdev_requested;
 
-pub fn client_selfdev_requested() -> bool {
-    std::env::var(CLIENT_SELFDEV_ENV).is_ok()
+const JCODE_REPO_URL: &str = "https://github.com/1jehuang/jcode.git";
+
+fn selfdev_clone_dir() -> Result<PathBuf> {
+    Ok(crate::storage::jcode_dir()?.join("source").join("jcode"))
+}
+
+fn resolve_or_clone_repo_dir() -> Result<PathBuf> {
+    if let Some(repo_dir) = build::get_repo_dir() {
+        return Ok(repo_dir);
+    }
+
+    let repo_dir = selfdev_clone_dir()?;
+    if repo_dir.exists() {
+        if build::is_jcode_repo(&repo_dir) {
+            return Ok(repo_dir);
+        }
+
+        anyhow::bail!(
+            "Self-dev source directory exists but is not a jcode repository: {}\n\
+             Move it aside or clone {} there, then retry.",
+            repo_dir.display(),
+            JCODE_REPO_URL
+        );
+    }
+
+    let parent = repo_dir
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Invalid self-dev clone path: {}", repo_dir.display()))?;
+    std::fs::create_dir_all(parent)?;
+
+    output::stderr_info(format!(
+        "No local jcode checkout found; cloning self-dev source into {}...",
+        repo_dir.display()
+    ));
+
+    let status = jcode_env::command("git")
+        .arg("clone")
+        .arg(JCODE_REPO_URL)
+        .arg(&repo_dir)
+        .status()
+        .map_err(|e| anyhow::anyhow!("Failed to run git clone for self-dev source: {e}"))?;
+
+    if !status.success() {
+        anyhow::bail!(
+            "Failed to clone self-dev source from {} into {} (git exited with {}).\n\
+             Clone it manually with: git clone {} {}",
+            JCODE_REPO_URL,
+            repo_dir.display(),
+            status,
+            JCODE_REPO_URL,
+            repo_dir.display()
+        );
+    }
+
+    if !build::is_jcode_repo(&repo_dir) {
+        anyhow::bail!(
+            "Cloned self-dev source is not a valid jcode repository: {}",
+            repo_dir.display()
+        );
+    }
+
+    Ok(repo_dir)
 }
 
 async fn wait_for_reloading_server() -> bool {
@@ -39,8 +101,8 @@ pub async fn run_self_dev(should_build: bool, resume_session: Option<String>) ->
     startup_profile::mark("run_self_dev_enter");
     crate::env::set_var(CLIENT_SELFDEV_ENV, "1");
 
-    let repo_dir =
-        build::get_repo_dir().ok_or_else(|| anyhow::anyhow!("Could not find jcode repository"))?;
+    let repo_dir = resolve_or_clone_repo_dir()?;
+    crate::env::set_var("JCODE_REPO_DIR", &repo_dir);
 
     startup_profile::mark("selfdev_session_create");
     let is_resume = resume_session.is_some();
@@ -63,6 +125,7 @@ pub async fn run_self_dev(should_build: bool, resume_session: Option<String>) ->
 
     if should_build {
         let source = build::current_source_state(&repo_dir)?;
+        let prerelease = build::linux_prerelease_candidate(&repo_dir, &source);
         let build = build::selfdev_build_command(&repo_dir);
         output::stderr_info(format!("Building with {}...", build.display));
 
@@ -70,6 +133,9 @@ pub async fn run_self_dev(should_build: bool, resume_session: Option<String>) ->
         build::ensure_source_state_matches(&repo_dir, &source)?;
 
         build::publish_local_current_build_for_source(&repo_dir, &source)?;
+        if prerelease {
+            build::dispatch_linux_prerelease(&repo_dir, &source, None);
+        }
 
         output::stderr_info("✓ Build complete; updated current launcher");
     }
@@ -102,7 +168,7 @@ pub async fn run_self_dev(should_build: bool, resume_session: Option<String>) ->
     }
 
     let mut server_running = super::dispatch::server_is_running().await;
-    if !server_running && std::env::var("JCODE_RESUMING").is_ok() {
+    if !server_running && jcode_env::var("JCODE_RESUMING").is_ok() {
         if let Some(state) = crate::server::recent_reload_state(std::time::Duration::from_secs(30))
         {
             match state.phase {
@@ -157,13 +223,18 @@ pub async fn run_self_dev(should_build: bool, resume_session: Option<String>) ->
         super::dispatch::spawn_server(&ProviderChoice::Auto, None, None).await?;
     }
 
-    if std::env::var("JCODE_RESUMING").is_err() && server_running {
+    if jcode_env::var("JCODE_RESUMING").is_err() && server_running {
         output::stderr_info("Connecting to shared server...");
     }
 
     output::stderr_info("Starting self-dev TUI...");
 
-    super::tui_launch::run_tui_client(Some(session_id), None, !server_running, false).await
+    super::tui_launch::run_tui_client(super::tui_launch::TuiLaunchOptions {
+        resume_session: Some(session_id),
+        server_spawning: !server_running,
+        ..Default::default()
+    })
+    .await
 }
 #[cfg(test)]
 #[path = "selfdev_tests.rs"]

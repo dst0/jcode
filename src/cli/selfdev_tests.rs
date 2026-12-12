@@ -18,7 +18,7 @@ impl EnvVarGuard {
         Self {
             vars: names
                 .iter()
-                .map(|name| (*name, std::env::var_os(name)))
+                .map(|name| (*name, jcode_env::var_os(name)))
                 .collect(),
         }
     }
@@ -322,11 +322,7 @@ fn test_selfdev_build_command_can_target_all() {
     let build =
         build::selfdev_build_command_for_target(temp.path(), build::SelfDevBuildTarget::All);
     assert!(build.display.contains("-p jcode --bin jcode"));
-    assert!(
-        build
-            .display
-            .contains("-p jcode-desktop --bin jcode-desktop")
-    );
+    assert!(build.display.contains("-p jcode --bin jcode"));
 }
 
 #[test]
@@ -336,17 +332,4 @@ fn test_selfdev_build_command_can_target_tui_only() {
         build::selfdev_build_command_for_target(temp.path(), build::SelfDevBuildTarget::Tui);
     assert!(build.display.contains("-p jcode --bin jcode"));
     assert!(!build.display.contains("jcode-desktop"));
-}
-
-#[test]
-fn test_selfdev_build_command_can_target_desktop_only() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let build =
-        build::selfdev_build_command_for_target(temp.path(), build::SelfDevBuildTarget::Desktop);
-    assert!(!build.display.contains("-p jcode --bin jcode"));
-    assert!(
-        build
-            .display
-            .contains("-p jcode-desktop --bin jcode-desktop")
-    );
 }

@@ -124,7 +124,7 @@ pub fn render_image_widget(
         .get()
         .and_then(|p| p.as_ref())
         .map(|picker| image_area.width as u32 * picker.font_size().0 as u32);
-    let cached = get_cached_diagram(hash, min_cached_width);
+    let cached = get_cached_diagram_prefer_width(hash, min_cached_width);
     let (img_width, path) = if let Some(cached) = cached {
         (cached.width, Some(cached.path))
     } else {
@@ -153,6 +153,30 @@ pub fn render_image_widget(
     } else {
         image_area
     };
+
+    if runtime::use_classic_kitty()
+        && PICKER
+            .get()
+            .and_then(|picker| picker.as_ref())
+            .is_some_and(|picker| picker.protocol_type() == ProtocolType::Kitty)
+    {
+        return if path.as_ref().is_some_and(|path| {
+            kitty_classic::render_widget(
+                hash,
+                path,
+                render_area,
+                buf,
+                Resize::Crop(Some(CropOptions {
+                    clip_top: crop_top,
+                    clip_left: false,
+                })),
+            )
+        }) {
+            area.height
+        } else {
+            0
+        };
+    }
 
     // Try to render from existing state - single lock for the whole operation
     {
@@ -202,7 +226,7 @@ pub fn render_image_widget(
                     .ok()
                     .and_then(|mut map| {
                         let prev = map.get(&hash).cloned();
-                        map.insert(hash, state_key.clone());
+                        super::bounded_bookkeeping_insert(&mut map, hash, state_key.clone());
                         prev
                     })
                     .map(|prev| prev == state_key)
@@ -239,7 +263,8 @@ pub fn render_image_widget(
         if let Ok(mut dbg) = MERMAID_DEBUG.lock() {
             dbg.stats.image_state_misses += 1;
         }
-        let protocol = picker.new_resize_protocol(img);
+        let source_bytes = img.as_bytes().len();
+        let protocol = runtime::new_resize_protocol(picker, img);
 
         let mut state = IMAGE_STATE
             .lock()
@@ -249,6 +274,7 @@ pub fn render_image_widget(
             ImageState {
                 protocol,
                 source_path: path.clone(),
+                source_bytes,
                 last_area: Some(render_area),
                 resize_mode: ResizeMode::Crop,
                 last_crop_top: false,
@@ -352,7 +378,7 @@ fn render_image_widget_fit_inner(
             .and_then(|p| p.as_ref())
             .map(|picker| image_area.width as u32 * picker.font_size().0 as u32)
     };
-    let cached = get_cached_diagram(hash, min_cached_width);
+    let cached = get_cached_diagram_prefer_width(hash, min_cached_width);
     let (img_width, path) = if let Some(cached) = cached {
         (cached.width, Some(cached.path))
     } else {
@@ -377,6 +403,27 @@ fn render_image_widget_fit_inner(
     } else {
         image_area
     };
+
+    if runtime::use_classic_kitty()
+        && PICKER
+            .get()
+            .and_then(|picker| picker.as_ref())
+            .is_some_and(|picker| picker.protocol_type() == ProtocolType::Kitty)
+    {
+        let resize = if scale_up {
+            Resize::Scale(None)
+        } else {
+            Resize::Fit(None)
+        };
+        return if path
+            .as_ref()
+            .is_some_and(|path| kitty_classic::render_widget(hash, path, render_area, buf, resize))
+        {
+            area.height
+        } else {
+            0
+        };
+    }
 
     {
         let mut state = IMAGE_STATE
@@ -421,7 +468,7 @@ fn render_image_widget_fit_inner(
                     .ok()
                     .and_then(|mut map| {
                         let prev = map.get(&hash).cloned();
-                        map.insert(hash, state_key.clone());
+                        super::bounded_bookkeeping_insert(&mut map, hash, state_key.clone());
                         prev
                     })
                     .map(|prev| prev == state_key)
@@ -464,7 +511,8 @@ fn render_image_widget_fit_inner(
         } else {
             Resize::Fit(None)
         };
-        let protocol = picker.new_resize_protocol(img);
+        let source_bytes = img.as_bytes().len();
+        let protocol = runtime::new_resize_protocol(picker, img);
 
         let mut state = IMAGE_STATE
             .lock()
@@ -474,6 +522,7 @@ fn render_image_widget_fit_inner(
             ImageState {
                 protocol,
                 source_path: path.clone(),
+                source_bytes,
                 last_area: Some(render_area),
                 resize_mode: target_mode,
                 last_crop_top: false,

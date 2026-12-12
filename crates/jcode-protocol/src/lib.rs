@@ -6,16 +6,54 @@
 //! Socket types:
 //! - Main socket: TUI/client communication with agent
 //! - Agent socket: Inter-agent communication (AI-to-AI)
+#![deny(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
 
+/// Selected model-provider OAuth identity for the telemetry notice handshake.
+/// Debug formatting must never disclose this personal information.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct ProviderOAuthEmail(String);
+
+impl ProviderOAuthEmail {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for ProviderOAuthEmail {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ProviderOAuthEmail([REDACTED])")
+    }
+}
+
+mod screen;
+pub use screen::*;
+mod comm_format;
 mod notifications;
+
+pub use comm_format::*;
+pub use jcode_session_types::TurnStopReason;
 pub use notifications::{FeatureToggle, NotificationType};
 
 use jcode_batch_types::BatchProgress;
 use jcode_message_types::{InputShellResult, ToolCall};
-use jcode_plan::PlanItem;
+use jcode_plan::{PlanItem, VersionedPlan, next_runnable_item_ids, summarize_plan_graph};
 use jcode_side_panel_types::{SidePanelSnapshot, snapshot_is_empty};
+
+fn applets_is_empty(applets: &jcode_applet_types::AgentApplets) -> bool {
+    applets.instances.is_empty()
+}
+use std::collections::BTreeMap;
 
 #[path = "protocol_memory.rs"]
 mod memory_snapshots;
@@ -35,6 +73,30 @@ pub enum TranscriptMode {
     Send,
 }
 
+/// Push-to-talk state captured outside the TUI (for example `jcode companion`),
+/// shown in the target session's status line.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum VoiceActivity {
+    /// Microphone open. `levels` holds recent RMS levels (`0.0..=1.0`),
+    /// oldest first. `live` is the partial transcript so far.
+    Recording {
+        #[serde(default)]
+        elapsed_ms: u64,
+        #[serde(default)]
+        levels: Vec<f32>,
+        #[serde(default)]
+        live: String,
+    },
+    /// Key released, waiting for the final transcript.
+    Transcribing {
+        #[serde(default)]
+        live: String,
+    },
+    /// Capture ended (sent, cancelled or failed). Clears the indicator.
+    Idle,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CommDeliveryMode {
@@ -43,9 +105,177 @@ pub enum CommDeliveryMode {
     Wake,
 }
 
+/// A client's claim about the transcript prefix it already holds, used to
+/// request only the remaining History messages.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryBase {
+    /// Number of leading History messages the client holds.
+    pub count: usize,
+    /// [`history_prefix_fingerprint`] of those messages.
+    pub fingerprint: u64,
+    /// [`history_images_fingerprint`] of the rendered images the client holds.
+    /// When it matches, History omits `images` and sets `images_unchanged`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images_fingerprint: Option<u64>,
+    /// Opt into a recent rendered-history window on a full bootstrap. Only
+    /// honored when `count` is zero, never combined with prefix validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_messages: Option<usize>,
+}
+
+/// Synthetic lazy-window marker used by remote transcript bootstraps.
+pub const RECENT_HISTORY_MARKER_PREFIX: &str = "Earlier remote history - ";
+
+/// `Pong.capabilities` entry of servers that accept `Request::ClientFocus`.
+pub const CLIENT_FOCUS_CAPABILITY: &str = "client_focus";
+
+impl HistoryBase {
+    /// Request a bounded initial view. Older servers ignore this hint and
+    /// return their ordinary full History payload.
+    pub fn recent(visible: usize) -> Self {
+        Self {
+            count: 0,
+            fingerprint: 0,
+            images_fingerprint: None,
+            recent_messages: Some(visible),
+        }
+    }
+}
+
+/// Stable fingerprint of a History image set (order, metadata and data).
+pub fn history_images_fingerprint(images: &[jcode_session_types::RenderedImage]) -> u64 {
+    let mut fingerprinter = HistoryFingerprinter::default();
+    for image in images {
+        fingerprinter.feed(image.media_type.as_bytes());
+        fingerprinter.feed(image.data.as_bytes());
+        fingerprinter.feed(image.label.as_deref().unwrap_or("\u{0}").as_bytes());
+        fingerprinter.feed(
+            serde_json::to_string(&(&image.source, &image.anchor, &image.history_message_index))
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        fingerprinter.count += 1;
+    }
+    fingerprinter.finish()
+}
+
+/// Stable, process-independent fingerprint of History messages, shared by the
+/// client (to describe what it has) and the server (to verify the claim).
+/// Covers every field the client renders, so any divergence falls back to a
+/// full transcript.
+pub fn history_prefix_fingerprint<'a>(
+    messages: impl IntoIterator<Item = HistoryMessageRef<'a>>,
+) -> u64 {
+    let mut fingerprinter = HistoryFingerprinter::default();
+    for message in messages {
+        fingerprinter.push(message);
+    }
+    fingerprinter.finish()
+}
+
+/// Streaming form of [`history_prefix_fingerprint`], so a client can extend
+/// the fingerprint of an applied transcript with a delta tail without
+/// re-hashing (or retaining) the prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryFingerprinter {
+    hash: u64,
+    count: usize,
+}
+
+impl Default for HistoryFingerprinter {
+    fn default() -> Self {
+        // FNV-1a 64: deterministic across processes and builds, unlike
+        // std's randomized DefaultHasher.
+        Self {
+            hash: 0xcbf2_9ce4_8422_2325,
+            count: 0,
+        }
+    }
+}
+
+impl HistoryFingerprinter {
+    fn feed(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.hash ^= u64::from(*byte);
+            self.hash = self.hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        // Separator so field boundaries cannot alias.
+        self.hash ^= 0xff;
+        self.hash = self.hash.wrapping_mul(0x0100_0000_01b3);
+    }
+
+    pub fn push(&mut self, message: HistoryMessageRef<'_>) {
+        self.count += 1;
+        self.feed(message.role.as_bytes());
+        self.feed(message.content.as_bytes());
+        for call in message.tool_calls {
+            self.feed(call.as_bytes());
+        }
+        self.feed(&(message.tool_calls.len() as u64).to_le_bytes());
+        match message.tool_data {
+            Some(tool) => {
+                self.feed(b"tool");
+                self.feed(tool.id.as_bytes());
+                self.feed(tool.name.as_bytes());
+                self.feed(
+                    serde_json::to_string(&tool.input)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                );
+            }
+            None => self.feed(b"-"),
+        }
+    }
+
+    /// Number of messages pushed so far.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Fingerprint of everything pushed so far. Does not consume, so more
+    /// messages can be pushed afterwards.
+    pub fn finish(&self) -> u64 {
+        let mut done = *self;
+        done.feed(&(self.count as u64).to_le_bytes());
+        done.hash
+    }
+
+    pub fn base(&self) -> HistoryBase {
+        HistoryBase {
+            count: self.count,
+            fingerprint: self.finish(),
+            images_fingerprint: None,
+            recent_messages: None,
+        }
+    }
+}
+
+/// Borrowed view of the fields [`history_prefix_fingerprint`] covers, so the
+/// client can fingerprint its rendered transcript without converting it.
+#[derive(Debug, Clone, Copy)]
+pub struct HistoryMessageRef<'a> {
+    pub role: &'a str,
+    pub content: &'a str,
+    pub tool_calls: &'a [String],
+    pub tool_data: Option<&'a ToolCall>,
+}
+
+impl<'a> From<&'a HistoryMessage> for HistoryMessageRef<'a> {
+    fn from(message: &'a HistoryMessage) -> Self {
+        Self {
+            role: &message.role,
+            content: &message.content,
+            tool_calls: message.tool_calls.as_deref().unwrap_or(&[]),
+            tool_data: message.tool_data.as_ref(),
+        }
+    }
+}
+
 /// A message in conversation history (for sync)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_stats: Option<jcode_session_types::ResponseStats>,
     pub role: String,
     pub content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -61,1120 +291,120 @@ pub struct SessionActivitySnapshot {
     pub current_tool_name: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TokenUsageTotals {
+    /// Sum of full prompt sizes for requests with cache telemetry. None means
+    /// legacy records lack per-request accounting, not that the total is zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_prompt_tokens: Option<u64>,
+    pub messages_with_token_usage: usize,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// Input tokens from requests where the provider reported cache telemetry.
+    /// This may be lower than `input_tokens` for providers or older sessions that
+    /// did not expose cache-read/cache-write fields.
+    pub cache_reported_input_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct AuthProviderId(pub String);
+
+impl AuthProviderId {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct RuntimeProviderKey(pub String);
+
+impl RuntimeProviderKey {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct CatalogNamespace(pub String);
+
+impl CatalogNamespace {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthCredentialSource {
+    ApiKeyFile,
+    ProcessEnv,
+    OAuthTokenStore,
+    ExternalImport,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMethod {
+    TuiPasteApiKey,
+    RemoteTuiPasteApiKey,
+    CliLogin,
+    EnvFilePreseeded,
+    ProcessEnvPreseeded,
+    OAuthBrowser,
+    DeviceCode,
+    ExternalImport,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthChanged {
+    pub provider: AuthProviderId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_source: Option<AuthCredentialSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<AuthMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_runtime: Option<RuntimeProviderKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_catalog_namespace: Option<CatalogNamespace>,
+}
+
+impl AuthChanged {
+    pub fn new(provider: impl Into<String>) -> Self {
+        Self {
+            provider: AuthProviderId::new(provider),
+            credential_source: None,
+            auth_method: None,
+            expected_runtime: None,
+            expected_catalog_namespace: None,
+        }
+    }
+}
+
 pub type ReloadRecoverySnapshot = jcode_selfdev_types::ReloadRecoveryDirective;
 
-/// Client request to server
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum Request {
-    /// Send a message to the agent
-    #[serde(rename = "message")]
-    Message {
-        id: u64,
-        content: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        images: Vec<(String, String)>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        system_reminder: Option<String>,
-    },
+mod wire;
+pub use wire::{AccountUsageSnapshot, AccountUsageWindow, Request, ServerEvent, TurnIdentity};
+pub use wire::{SessionToolConfig, SessionToolDefinition};
 
-    /// Cancel current generation
-    #[serde(rename = "cancel")]
-    Cancel { id: u64 },
-
-    /// Move the currently executing tool to background
-    #[serde(rename = "background_tool")]
-    BackgroundTool { id: u64 },
-
-    /// Soft interrupt: inject message at next safe point without cancelling
-    #[serde(rename = "soft_interrupt")]
-    SoftInterrupt {
-        id: u64,
-        content: String,
-        /// If true, can skip remaining tools at injection point C
-        #[serde(default)]
-        urgent: bool,
-    },
-
-    /// Cancel all pending soft interrupts (remove from server queue before injection)
-    #[serde(rename = "cancel_soft_interrupts")]
-    CancelSoftInterrupts { id: u64 },
-
-    /// Clear conversation history
-    #[serde(rename = "clear")]
-    Clear { id: u64 },
-
-    /// Rewind conversation history to the given 1-based message index.
-    #[serde(rename = "rewind")]
-    Rewind { id: u64, message_index: usize },
-
-    /// Undo the most recent rewind, if one is available.
-    #[serde(rename = "rewind_undo")]
-    RewindUndo { id: u64 },
-
-    /// Health check
-    #[serde(rename = "ping")]
-    Ping { id: u64 },
-
-    /// Get current state (debug)
-    #[serde(rename = "state")]
-    GetState { id: u64 },
-
-    /// Execute a debug command (debug socket only)
-    #[serde(rename = "debug_command")]
-    DebugCommand {
-        id: u64,
-        command: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        session_id: Option<String>,
-    },
-
-    /// Execute a client debug command (forwarded to TUI)
-    #[serde(rename = "client_debug_command")]
-    ClientDebugCommand { id: u64, command: String },
-
-    /// Response from TUI for client debug command
-    #[serde(rename = "client_debug_response")]
-    ClientDebugResponse { id: u64, output: String },
-
-    /// Subscribe to events (for TUI clients)
-    #[serde(rename = "subscribe")]
-    Subscribe {
-        id: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        working_dir: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        selfdev: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        target_session_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        client_instance_id: Option<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        client_has_local_history: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        allow_session_takeover: bool,
-    },
-
-    /// Get full conversation history (for TUI sync on connect)
-    #[serde(rename = "get_history")]
-    GetHistory { id: u64 },
-
-    /// Get a bounded view of compacted historical messages for lazy transcript expansion.
-    #[serde(rename = "get_compacted_history")]
-    GetCompactedHistory {
-        id: u64,
-        /// Number of leading compacted messages the client wants rendered before the live tail.
-        visible_messages: usize,
-    },
-
-    /// Trigger server hot reload (build new version, restart)
-    #[serde(rename = "reload")]
-    Reload { id: u64 },
-
-    /// Resume a specific session by ID
-    #[serde(rename = "resume_session")]
-    ResumeSession {
-        id: u64,
-        session_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        client_instance_id: Option<String>,
-        #[serde(default)]
-        client_has_local_history: bool,
-        #[serde(default)]
-        allow_session_takeover: bool,
-    },
-
-    /// Deliver a scheduled task to a currently live session.
-    #[serde(rename = "notify_session")]
-    NotifySession {
-        id: u64,
-        session_id: String,
-        message: String,
-    },
-
-    /// Inject externally transcribed text into a live TUI session.
-    #[serde(rename = "transcript")]
-    Transcript {
-        id: u64,
-        text: String,
-        #[serde(default)]
-        mode: TranscriptMode,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_id: Option<String>,
-    },
-
-    /// Execute a shell command from `!cmd` in the active remote session.
-    #[serde(rename = "input_shell")]
-    InputShell { id: u64, command: String },
-
-    /// Cycle the active model (direction: 1 for next, -1 for previous)
-    #[serde(rename = "cycle_model")]
-    CycleModel {
-        id: u64,
-        #[serde(default = "default_model_direction")]
-        direction: i8,
-    },
-
-    #[serde(rename = "refresh_models")]
-    RefreshModels { id: u64 },
-
-    /// Set the active model by name
-    #[serde(rename = "set_model")]
-    SetModel { id: u64, model: String },
-
-    /// Set or clear the session-scoped subagent model preference.
-    #[serde(rename = "set_subagent_model")]
-    SetSubagentModel {
-        id: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        model: Option<String>,
-    },
-
-    /// Launch a subagent immediately in the active session.
-    #[serde(rename = "run_subagent")]
-    RunSubagent {
-        id: u64,
-        prompt: String,
-        subagent_type: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        model: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_id: Option<String>,
-    },
-
-    /// Set reasoning effort for OpenAI models (none|low|medium|high|xhigh)
-    #[serde(rename = "set_reasoning_effort")]
-    SetReasoningEffort { id: u64, effort: String },
-
-    /// Set service tier for OpenAI models (priority|fast|flex|off)
-    #[serde(rename = "set_service_tier")]
-    SetServiceTier { id: u64, service_tier: String },
-
-    /// Set connection transport for OpenAI models (auto|https|websocket)
-    #[serde(rename = "set_transport")]
-    SetTransport { id: u64, transport: String },
-
-    /// Set Copilot premium request conservation mode (0=normal, 1=one-per-session, 2=zero)
-    #[serde(rename = "set_premium_mode")]
-    SetPremiumMode { id: u64, mode: u8 },
-
-    /// Toggle a runtime feature for this session
-    #[serde(rename = "set_feature")]
-    SetFeature {
-        id: u64,
-        feature: FeatureToggle,
-        enabled: bool,
-    },
-
-    /// Set the compaction mode for this session
-    #[serde(rename = "set_compaction_mode")]
-    SetCompactionMode {
-        id: u64,
-        mode: jcode_config_types::CompactionMode,
-    },
-
-    /// Split the current session — clone conversation into a new session
-    #[serde(rename = "split")]
-    Split { id: u64 },
-
-    /// Transfer the current session into a compacted handoff session
-    #[serde(rename = "transfer")]
-    Transfer { id: u64 },
-
-    /// Trigger manual context compaction
-    #[serde(rename = "compact")]
-    Compact { id: u64 },
-
-    /// Trigger immediate memory extraction for the current session
-    #[serde(rename = "trigger_memory_extraction")]
-    TriggerMemoryExtraction { id: u64 },
-
-    /// Notify server that auth credentials changed (e.g., after login)
-    #[serde(rename = "notify_auth_changed")]
-    NotifyAuthChanged { id: u64 },
-
-    /// Switch active Anthropic account label on the server session.
-    /// This keeps account overrides and provider credential caches in sync.
-    #[serde(rename = "switch_anthropic_account")]
-    SwitchAnthropicAccount { id: u64, label: String },
-
-    /// Switch active OpenAI account label on the server session.
-    /// This keeps account overrides and provider credential caches in sync.
-    #[serde(rename = "switch_openai_account")]
-    SwitchOpenAiAccount { id: u64, label: String },
-
-    /// Send stdin input to a running command that requested it
-    #[serde(rename = "stdin_response")]
-    StdinResponse {
-        id: u64,
-        /// Matches the request_id from StdinRequest
-        request_id: String,
-        /// The user's input (line of text)
-        input: String,
-    },
-
-    // === Agent-to-agent communication ===
-    /// Register as an external agent
-    #[serde(rename = "agent_register")]
-    AgentRegister {
-        id: u64,
-        agent_name: String,
-        capabilities: Vec<String>,
-    },
-
-    /// Send a task to jcode agent
-    #[serde(rename = "agent_task")]
-    AgentTask {
-        id: u64,
-        from_agent: String,
-        task: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        context: Option<serde_json::Value>,
-        /// Whether to wait for completion or return immediately
-        #[serde(default)]
-        async_: bool,
-    },
-
-    /// Query jcode agent's capabilities
-    #[serde(rename = "agent_capabilities")]
-    AgentCapabilities { id: u64 },
-
-    /// Get conversation context (for handoff between agents)
-    #[serde(rename = "agent_context")]
-    AgentContext { id: u64 },
-
-    // === Agent communication ===
-    /// Share context with other agents
-    #[serde(rename = "comm_share")]
-    CommShare {
-        id: u64,
-        session_id: String,
-        key: String,
-        value: String,
-        #[serde(default)]
-        append: bool,
-    },
-
-    /// Read shared context from other agents
-    #[serde(rename = "comm_read")]
-    CommRead {
-        id: u64,
-        session_id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        key: Option<String>,
-    },
-
-    /// Send a message to other agents
-    #[serde(rename = "comm_message")]
-    CommMessage {
-        id: u64,
-        from_session: String,
-        message: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        to_session: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        channel: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        delivery: Option<CommDeliveryMode>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        wake: Option<bool>,
-    },
-
-    /// List agents and their activity
-    #[serde(rename = "comm_list")]
-    CommList { id: u64, session_id: String },
-
-    /// List swarm channels and subscriber counts
-    #[serde(rename = "comm_list_channels")]
-    CommListChannels { id: u64, session_id: String },
-
-    /// List members subscribed to a swarm channel
-    #[serde(rename = "comm_channel_members")]
-    CommChannelMembers {
-        id: u64,
-        session_id: String,
-        channel: String,
-    },
-
-    /// Propose a swarm plan update
-    #[serde(rename = "comm_propose_plan")]
-    CommProposePlan {
-        id: u64,
-        session_id: String,
-        items: Vec<PlanItem>,
-    },
-
-    /// Approve a plan proposal (coordinator only)
-    #[serde(rename = "comm_approve_plan")]
-    CommApprovePlan {
-        id: u64,
-        session_id: String,
-        proposer_session: String,
-    },
-
-    /// Reject a plan proposal (coordinator only)
-    #[serde(rename = "comm_reject_plan")]
-    CommRejectPlan {
-        id: u64,
-        session_id: String,
-        proposer_session: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-    },
-
-    /// Spawn a new agent session (coordinator only)
-    #[serde(rename = "comm_spawn")]
-    CommSpawn {
-        id: u64,
-        session_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        working_dir: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        initial_message: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        request_nonce: Option<String>,
-    },
-
-    /// Stop/destroy an agent session (coordinator only)
-    #[serde(rename = "comm_stop")]
-    CommStop {
-        id: u64,
-        session_id: String,
-        target_session: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        force: Option<bool>,
-    },
-
-    /// Assign a role to an agent (coordinator only)
-    #[serde(rename = "comm_assign_role")]
-    CommAssignRole {
-        id: u64,
-        session_id: String,
-        target_session: String,
-        role: String,
-    },
-
-    /// Get a summary of an agent's recent tool calls
-    #[serde(rename = "comm_summary")]
-    CommSummary {
-        id: u64,
-        session_id: String,
-        target_session: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        limit: Option<usize>,
-    },
-
-    /// Get a lightweight status snapshot for an agent, even while it is busy
-    #[serde(rename = "comm_status")]
-    CommStatus {
-        id: u64,
-        session_id: String,
-        target_session: String,
-    },
-
-    /// Submit a structured swarm completion/progress report for this session
-    #[serde(rename = "comm_report")]
-    CommReport {
-        id: u64,
-        session_id: String,
-        /// Completion status to record for this member. Defaults to ready.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        status: Option<String>,
-        /// Main report body.
-        message: String,
-        /// Optional validation/testing summary.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        validation: Option<String>,
-        /// Optional blockers/follow-up summary.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        follow_up: Option<String>,
-    },
-
-    /// Read another agent's full conversation context
-    #[serde(rename = "comm_read_context")]
-    CommReadContext {
-        id: u64,
-        session_id: String,
-        target_session: String,
-    },
-
-    /// Attach/resync this session with the swarm plan
-    #[serde(rename = "comm_resync_plan")]
-    CommResyncPlan { id: u64, session_id: String },
-
-    /// Get a lightweight summary of the current swarm plan graph
-    #[serde(rename = "comm_plan_status")]
-    CommPlanStatus { id: u64, session_id: String },
-
-    /// Assign a task from the plan to a specific agent (coordinator only)
-    #[serde(rename = "comm_assign_task")]
-    CommAssignTask {
-        id: u64,
-        session_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        target_session: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        task_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        message: Option<String>,
-    },
-
-    /// Assign the next runnable unassigned task from the plan (coordinator only)
-    #[serde(rename = "comm_assign_next")]
-    CommAssignNext {
-        id: u64,
-        session_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        target_session: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        working_dir: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        prefer_spawn: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        spawn_if_needed: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        message: Option<String>,
-    },
-
-    /// Control an existing assigned task lifecycle (coordinator only)
-    #[serde(rename = "comm_task_control")]
-    CommTaskControl {
-        id: u64,
-        session_id: String,
-        action: String,
-        task_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        target_session: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        message: Option<String>,
-    },
-
-    /// Subscribe to a named channel in the swarm
-    #[serde(rename = "comm_subscribe_channel")]
-    CommSubscribeChannel {
-        id: u64,
-        session_id: String,
-        channel: String,
-    },
-
-    /// Unsubscribe from a named channel in the swarm
-    #[serde(rename = "comm_unsubscribe_channel")]
-    CommUnsubscribeChannel {
-        id: u64,
-        session_id: String,
-        channel: String,
-    },
-
-    /// Wait until specified (or all) swarm members reach a target status
-    #[serde(rename = "comm_await_members")]
-    CommAwaitMembers {
-        id: u64,
-        session_id: String,
-        /// Statuses that count as "done" (e.g. ["completed", "stopped"])
-        target_status: Vec<String>,
-        /// Specific session IDs to watch. If empty, watches all non-self members.
-        #[serde(default)]
-        session_ids: Vec<String>,
-        /// Whether to wait for all matching members or wake when any member matches.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        mode: Option<String>,
-        /// Timeout in seconds (default 3600 = 1 hour)
-        #[serde(default)]
-        timeout_secs: Option<u64>,
-    },
-}
-
-/// Server event sent to client
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "wire protocol prioritizes straightforward serde payloads over boxing every larger event variant"
-)]
-pub enum ServerEvent {
-    /// Acknowledgment of request
-    #[serde(rename = "ack")]
-    Ack { id: u64 },
-
-    /// Streaming text delta
-    #[serde(rename = "text_delta")]
-    TextDelta { text: String },
-
-    /// Replace the current turn's streamed text content
-    /// Used when text-wrapped tool calls are recovered: the garbled text
-    /// shown during streaming is replaced with the clean prefix text.
-    #[serde(rename = "text_replace")]
-    TextReplace { text: String },
-
-    /// Tool call started
-    #[serde(rename = "tool_start")]
-    ToolStart { id: String, name: String },
-
-    /// Tool input delta (streaming JSON)
-    #[serde(rename = "tool_input")]
-    ToolInput { delta: String },
-
-    /// Tool call ended, now executing
-    #[serde(rename = "tool_exec")]
-    ToolExec { id: String, name: String },
-
-    /// Tool execution completed
-    #[serde(rename = "tool_done")]
-    ToolDone {
-        id: String,
-        name: String,
-        output: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
-
-    /// Image generated by a provider-native image generation tool.
-    #[serde(rename = "generated_image")]
-    GeneratedImage {
-        id: String,
-        path: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        metadata_path: Option<String>,
-        output_format: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        revised_prompt: Option<String>,
-    },
-
-    /// Batch tool progress update, including currently-running subcalls
-    #[serde(rename = "batch_progress")]
-    BatchProgress { progress: BatchProgress },
-
-    /// Token usage update
-    #[serde(rename = "tokens")]
-    TokenUsage {
-        input: u64,
-        output: u64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        cache_read_input: Option<u64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        cache_creation_input: Option<u64>,
-    },
-
-    /// Active transport/connection type for the current stream
-    #[serde(rename = "connection_type")]
-    ConnectionType { connection: String },
-
-    /// Connection phase update (authenticating, connecting, waiting, etc.)
-    #[serde(rename = "connection_phase")]
-    ConnectionPhase { phase: String },
-
-    /// Provider-supplied human-readable transport detail for the current stream.
-    #[serde(rename = "status_detail")]
-    StatusDetail { detail: String },
-
-    /// Provider has finished the visible assistant message, but the turn may still be
-    /// finalizing bookkeeping such as session IDs or completion trailers.
-    #[serde(rename = "message_end")]
-    MessageEnd,
-
-    /// Upstream provider info (e.g., which provider OpenRouter routed to)
-    #[serde(rename = "upstream_provider")]
-    UpstreamProvider { provider: String },
-
-    /// Swarm status update (subagent/session lifecycle info)
-    #[serde(rename = "swarm_status")]
-    SwarmStatus { members: Vec<SwarmMemberStatus> },
-
-    /// Full swarm plan snapshot for synchronization and UI rendering.
-    #[serde(rename = "swarm_plan")]
-    SwarmPlan {
-        swarm_id: String,
-        version: u64,
-        items: Vec<PlanItem>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        participants: Vec<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        summary: Option<PlanGraphStatus>,
-    },
-
-    /// Plan proposal payload delivered to the coordinator.
-    #[serde(rename = "swarm_plan_proposal")]
-    SwarmPlanProposal {
-        swarm_id: String,
-        proposer_session: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        proposer_name: Option<String>,
-        items: Vec<PlanItem>,
-        summary: String,
-        proposal_key: String,
-    },
-
-    /// Soft interrupt message was injected at a safe point
-    #[serde(rename = "soft_interrupt_injected")]
-    SoftInterruptInjected {
-        /// The injected message content
-        content: String,
-        /// Optional display role override for the injected content (e.g. "system")
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        display_role: Option<String>,
-        /// Which injection point: "A" (after stream), "B" (no tools),
-        /// "C" (between tools), "D" (after all tools)
-        point: String,
-        /// Number of tools skipped (only for urgent interrupt at point C)
-        #[serde(skip_serializing_if = "Option::is_none")]
-        tools_skipped: Option<usize>,
-    },
-
-    /// Current turn was interrupted by explicit user cancel.
-    ///
-    /// This is rendered as a system/status notice (not assistant content),
-    /// so it does not blend into streaming model output.
-    #[serde(rename = "interrupted")]
-    Interrupted,
-
-    /// Relevant memory was injected into the conversation
-    #[serde(rename = "memory_injected")]
-    MemoryInjected {
-        /// Number of memories injected
-        count: usize,
-        /// Exact memory content that was injected
-        #[serde(default)]
-        prompt: String,
-        /// Display-only version of the injected memory content.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        display_prompt: Option<String>,
-        /// Character length of injected content
-        #[serde(default)]
-        prompt_chars: usize,
-        /// Age of the precomputed memory payload at injection time
-        #[serde(default)]
-        computed_age_ms: u64,
-    },
-
-    /// Memory activity state update for remote clients.
-    #[serde(rename = "memory_activity")]
-    MemoryActivity { activity: MemoryActivitySnapshot },
-
-    /// Context compaction occurred (background summary or emergency drop)
-    #[serde(rename = "compaction")]
-    Compaction {
-        /// What triggered it: "background", "hard_compact", "auto_recovery"
-        trigger: String,
-        /// Token count before compaction
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pre_tokens: Option<u64>,
-        /// Token estimate after compaction was applied
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        post_tokens: Option<u64>,
-        /// Approximate tokens saved by this compaction event
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tokens_saved: Option<u64>,
-        /// Time spent compacting in the background (0 for synchronous emergency compaction)
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        duration_ms: Option<u64>,
-        /// Number of messages dropped (for hard/emergency compaction)
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        messages_dropped: Option<usize>,
-        /// Number of messages summarized or compacted by this event
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        messages_compacted: Option<usize>,
-        /// Character count of the persisted summary after compaction
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        summary_chars: Option<usize>,
-        /// Count of recent messages still kept verbatim after compaction
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        active_messages: Option<usize>,
-    },
-
-    /// Message/turn completed
-    #[serde(rename = "done")]
-    Done { id: u64 },
-
-    /// Error occurred
-    #[serde(rename = "error")]
-    Error {
-        id: u64,
-        message: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        retry_after_secs: Option<u64>,
-    },
-
-    /// Pong response
-    #[serde(rename = "pong")]
-    Pong { id: u64 },
-
-    /// Current state (debug)
-    #[serde(rename = "state")]
-    State {
-        id: u64,
-        session_id: String,
-        message_count: usize,
-        is_processing: bool,
-    },
-
-    /// Response for debug command
-    #[serde(rename = "debug_response")]
-    DebugResponse { id: u64, ok: bool, output: String },
-
-    /// MCP status update (sent after background MCP connections complete)
-    #[serde(rename = "mcp_status")]
-    McpStatus {
-        /// Server names with tool counts in "name:count" format
-        servers: Vec<String>,
-    },
-
-    /// Client debug command forwarded from debug socket to TUI
-    #[serde(rename = "client_debug_request")]
-    ClientDebugRequest { id: u64, command: String },
-
-    /// Session ID assigned
-    #[serde(rename = "session")]
-    SessionId { session_id: String },
-
-    /// Server requests that this client/session close itself.
-    #[serde(rename = "session_close_requested")]
-    SessionCloseRequested { reason: String },
-
-    /// Full conversation history (response to GetHistory)
-    #[serde(rename = "history")]
-    History {
-        id: u64,
-        session_id: String,
-        messages: Vec<HistoryMessage>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        images: Vec<jcode_session_types::RenderedImage>,
-        /// Provider name (e.g. "anthropic", "openai")
-        #[serde(skip_serializing_if = "Option::is_none")]
-        provider_name: Option<String>,
-        /// Model name (e.g. "claude-sonnet-4-20250514")
-        #[serde(skip_serializing_if = "Option::is_none")]
-        provider_model: Option<String>,
-        /// Available models for this provider
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        available_models: Vec<String>,
-        /// Route metadata for available models
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        available_model_routes: Vec<jcode_provider_core::ModelRoute>,
-        /// Connected MCP server names
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        mcp_servers: Vec<String>,
-        /// Available skill names
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        skills: Vec<String>,
-        /// Total session token usage (input, output)
-        #[serde(skip_serializing_if = "Option::is_none")]
-        total_tokens: Option<(u64, u64)>,
-        /// All session IDs on the server
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        all_sessions: Vec<String>,
-        /// Number of connected clients
-        #[serde(skip_serializing_if = "Option::is_none")]
-        client_count: Option<usize>,
-        /// Whether this session is in canary/self-dev mode
-        #[serde(skip_serializing_if = "Option::is_none")]
-        is_canary: Option<bool>,
-        /// Server binary version string (e.g. "v0.1.123 (abc1234)")
-        #[serde(skip_serializing_if = "Option::is_none")]
-        server_version: Option<String>,
-        /// Server name for multi-server support (e.g. "blazing")
-        #[serde(skip_serializing_if = "Option::is_none")]
-        server_name: Option<String>,
-        /// Server icon for display (e.g. "🔥")
-        #[serde(skip_serializing_if = "Option::is_none")]
-        server_icon: Option<String>,
-        /// Whether a newer server binary is available on disk
-        #[serde(skip_serializing_if = "Option::is_none")]
-        server_has_update: Option<bool>,
-        /// Whether the session was interrupted mid-generation (crashed/disconnected while processing)
-        #[serde(skip_serializing_if = "Option::is_none")]
-        was_interrupted: Option<bool>,
-        /// Server-owned reload recovery directive for this session, if a reconnect should continue automatically.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reload_recovery: Option<ReloadRecoverySnapshot>,
-        /// Last observed actual connection type for this session (e.g. websocket, https/sse)
-        #[serde(skip_serializing_if = "Option::is_none")]
-        connection_type: Option<String>,
-        /// Last observed provider-supplied status detail for this session.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        status_detail: Option<String>,
-        /// Upstream provider (e.g., which provider OpenRouter routed to, or calculated preference)
-        #[serde(skip_serializing_if = "Option::is_none")]
-        upstream_provider: Option<String>,
-        /// Reasoning effort for OpenAI models
-        #[serde(skip_serializing_if = "Option::is_none")]
-        reasoning_effort: Option<String>,
-        /// Service tier override for OpenAI models
-        #[serde(skip_serializing_if = "Option::is_none")]
-        service_tier: Option<String>,
-        /// Session-scoped preferred model for subagents.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        subagent_model: Option<String>,
-        /// Session-scoped automatic review toggle.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        autoreview_enabled: Option<bool>,
-        /// Session-scoped automatic judge toggle.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        autojudge_enabled: Option<bool>,
-        /// Active compaction mode for this session
-        #[serde(default)]
-        compaction_mode: jcode_config_types::CompactionMode,
-        /// Current live processing state for this session, if known.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        activity: Option<SessionActivitySnapshot>,
-        /// Session-scoped side panel pages and active focus state
-        #[serde(default, skip_serializing_if = "snapshot_is_empty")]
-        side_panel: SidePanelSnapshot,
-    },
-
-    /// Expanded compacted-history window (response to GetCompactedHistory).
-    #[serde(rename = "compacted_history")]
-    CompactedHistory {
-        id: u64,
-        session_id: String,
-        messages: Vec<HistoryMessage>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        images: Vec<jcode_session_types::RenderedImage>,
-        compacted_total: usize,
-        compacted_visible: usize,
-        compacted_remaining: usize,
-    },
-
-    /// Side panel state changed for the active session
-    #[serde(rename = "side_panel_state")]
-    SidePanelState { snapshot: SidePanelSnapshot },
-
-    /// Server is reloading (clients should reconnect)
-    #[serde(rename = "reloading")]
-    Reloading {
-        /// New socket path to connect to (if different)
-        #[serde(skip_serializing_if = "Option::is_none")]
-        new_socket: Option<String>,
-    },
-
-    /// Progress update during server reload
-    #[serde(rename = "reload_progress")]
-    ReloadProgress {
-        /// Step name (e.g., "git_pull", "cargo_build", "exec")
-        step: String,
-        /// Human-readable message
-        message: String,
-        /// Whether this step succeeded (None = in progress)
-        #[serde(skip_serializing_if = "Option::is_none")]
-        success: Option<bool>,
-        /// Output from the step (stdout/stderr)
-        #[serde(skip_serializing_if = "Option::is_none")]
-        output: Option<String>,
-    },
-
-    /// Model changed (response to cycle_model)
-    #[serde(rename = "model_changed")]
-    ModelChanged {
-        id: u64,
-        model: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        provider_name: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
-
-    /// Reasoning effort changed (response to set_reasoning_effort)
-    #[serde(rename = "reasoning_effort_changed")]
-    ReasoningEffortChanged {
-        id: u64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        effort: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
-
-    /// Service tier changed (response to set_service_tier)
-    #[serde(rename = "service_tier_changed")]
-    ServiceTierChanged {
-        id: u64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        service_tier: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
-
-    /// Transport changed (response to set_transport)
-    #[serde(rename = "transport_changed")]
-    TransportChanged {
-        id: u64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        transport: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
-
-    /// Compaction mode changed (response to set_compaction_mode)
-    #[serde(rename = "compaction_mode_changed")]
-    CompactionModeChanged {
-        id: u64,
-        mode: jcode_config_types::CompactionMode,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
-
-    /// Available models updated (pushed after auth changes)
-    #[serde(rename = "available_models_updated")]
-    AvailableModelsUpdated {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        provider_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        provider_model: Option<String>,
-        available_models: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        available_model_routes: Vec<jcode_provider_core::ModelRoute>,
-    },
-
-    /// Notification from another agent (file conflict, message, shared context)
-    #[serde(rename = "notification")]
-    Notification {
-        /// Session ID of the agent that triggered the notification
-        from_session: String,
-        /// Friendly name of the agent (e.g., "fox")
-        #[serde(skip_serializing_if = "Option::is_none")]
-        from_name: Option<String>,
-        /// Type of notification
-        notification_type: NotificationType,
-        /// Human-readable message describing what happened
-        message: String,
-    },
-
-    /// External transcript text targeted at the active TUI input.
-    #[serde(rename = "transcript")]
-    Transcript { text: String, mode: TranscriptMode },
-
-    /// Completed `!cmd` shell execution for a connected remote client.
-    #[serde(rename = "input_shell_result")]
-    InputShellResult { result: InputShellResult },
-
-    /// Response to comm_read request
-    #[serde(rename = "comm_context")]
-    CommContext {
-        id: u64,
-        /// Shared context entries
-        entries: Vec<ContextEntry>,
-    },
-
-    /// Response to comm_list request
-    #[serde(rename = "comm_members")]
-    CommMembers { id: u64, members: Vec<AgentInfo> },
-
-    /// Response to comm_list_channels request
-    #[serde(rename = "comm_channels")]
-    CommChannels {
-        id: u64,
-        channels: Vec<SwarmChannelInfo>,
-    },
-
-    /// Response to comm_summary request
-    #[serde(rename = "comm_summary_response")]
-    CommSummaryResponse {
-        id: u64,
-        session_id: String,
-        tool_calls: Vec<ToolCallSummary>,
-    },
-
-    /// Response to comm_status request
-    #[serde(rename = "comm_status_response")]
-    CommStatusResponse {
-        id: u64,
-        snapshot: AgentStatusSnapshot,
-    },
-
-    /// Response to comm_report request
-    #[serde(rename = "comm_report_response")]
-    CommReportResponse {
-        id: u64,
-        status: String,
-        message: String,
-    },
-
-    /// Response to comm_plan_status request
-    #[serde(rename = "comm_plan_status_response")]
-    CommPlanStatusResponse { id: u64, summary: PlanGraphStatus },
-
-    /// Response to comm_assign_task request
-    #[serde(rename = "comm_assign_task_response")]
-    CommAssignTaskResponse {
-        id: u64,
-        task_id: String,
-        target_session: String,
-    },
-
-    /// Response to comm_task_control request
-    #[serde(rename = "comm_task_control_response")]
-    CommTaskControlResponse {
-        id: u64,
-        action: String,
-        task_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        target_session: Option<String>,
-        status: String,
-        summary: PlanGraphStatus,
-    },
-
-    /// Response to comm_read_context request
-    #[serde(rename = "comm_context_history")]
-    CommContextHistory {
-        id: u64,
-        session_id: String,
-        messages: Vec<HistoryMessage>,
-    },
-
-    /// Response to comm_spawn request
-    #[serde(rename = "comm_spawn_response")]
-    CommSpawnResponse {
-        id: u64,
-        session_id: String,
-        new_session_id: String,
-    },
-
-    /// Response to comm_await_members request
-    #[serde(rename = "comm_await_members_response")]
-    CommAwaitMembersResponse {
-        id: u64,
-        /// Whether the condition was met (false = timed out)
-        completed: bool,
-        /// Final status of each watched member
-        members: Vec<AwaitedMemberStatus>,
-        /// Human-readable summary
-        summary: String,
-    },
-
-    /// Response to split request — new session created with cloned conversation
-    #[serde(rename = "split_response")]
-    SplitResponse {
-        id: u64,
-        new_session_id: String,
-        new_session_name: String,
-    },
-
-    /// Response to compact request — context compaction status
-    #[serde(rename = "compact_result")]
-    CompactResult {
-        id: u64,
-        /// Human-readable status message
-        message: String,
-        /// Whether compaction was started successfully
-        success: bool,
-    },
-
-    /// A running command is waiting for stdin input from the user
-    #[serde(rename = "stdin_request")]
-    StdinRequest {
-        /// Unique request ID for matching the response
-        request_id: String,
-        /// The last line(s) of output (the prompt, e.g. "Password: ")
-        prompt: String,
-        /// Whether the input should be masked (password field)
-        #[serde(default)]
-        is_password: bool,
-        /// Tool call ID this is associated with
-        tool_call_id: String,
-    },
-}
-
-/// Summary of a tool call for the comm_summary response
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallSummary {
     pub tool_name: String,
@@ -1189,6 +419,23 @@ pub struct SwarmChannelInfo {
     pub member_count: usize,
 }
 
+/// Directory entry for one live swarm, used for cross-swarm discovery.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SwarmInfo {
+    pub swarm_id: String,
+    /// Human-readable, unique swarm label, when one has been set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_name: Option<String>,
+    pub member_count: usize,
+    /// Whether the requesting session belongs to this swarm.
+    #[serde(default)]
+    pub is_own: bool,
+}
+
 /// A shared context entry
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextEntry {
@@ -1200,7 +447,7 @@ pub struct ContextEntry {
 }
 
 /// Info about an agent
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentInfo {
     pub session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1213,7 +460,10 @@ pub struct AgentInfo {
     /// Optional status detail (current task, error, etc.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    /// Role: "agent", "coordinator", "worktree_manager"
+    /// Stable label of the task/role this member was spawned or assigned for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_label: Option<String>,
+    /// Role: "agent" or "coordinator"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     /// Whether this member is a headless spawned session.
@@ -1231,6 +481,49 @@ pub struct AgentInfo {
     /// Seconds since the last status change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_age_secs: Option<u64>,
+    /// Seconds since the last observed activity (token usage, turn start,
+    /// tool events, or swarm task heartbeats). Unlike `status_age_secs`,
+    /// which measures the last lifecycle transition, this reflects whether
+    /// the agent is actually doing work right now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_age_secs: Option<u64>,
+    /// Set when the stalled-worker watchdog flags this member: seconds it has
+    /// been running with no activity and no tool executing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalled_secs: Option<u64>,
+    /// Live activity (whether processing + current tool name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<SessionActivitySnapshot>,
+    /// Provider name (e.g. "anthropic").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
+    /// Provider model id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_model: Option<String>,
+    /// Reasoning effort the agent's provider is running with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_effort: Option<String>,
+    /// Number of turns the agent has run this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_count: Option<u64>,
+    /// Tokens churned (total, including cache) within the recent lookback window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_total_tokens: Option<u64>,
+    /// Output tokens produced within the recent lookback window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_output_tokens: Option<u64>,
+    /// Width of the recent-token lookback window, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_window_secs: Option<u64>,
+    /// Cumulative total tokens observed for the session lifetime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cumulative_total_tokens: Option<u64>,
+    /// Number of completed todos for this agent's session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todos_completed: Option<usize>,
+    /// Total number of todos for this agent's session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todos_total: Option<usize>,
 }
 
 /// Lightweight status snapshot for a swarm member.
@@ -1253,6 +546,13 @@ pub struct AgentStatusSnapshot {
     pub live_attachments: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_age_secs: Option<u64>,
+    /// Seconds since the last observed activity (tokens, turns, tool events,
+    /// or swarm task heartbeats), independent of lifecycle transitions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_age_secs: Option<u64>,
+    /// Seconds stalled, when the stalled-worker watchdog flags this member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalled_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joined_age_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1280,6 +580,19 @@ pub struct PlanGraphStatus {
     pub active_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub completed_ids: Vec<String>,
+    /// Terminal without completing: failed, stopped, or crashed items. A plan
+    /// whose run "finished" with entries here did not finish cleanly, so
+    /// schedulers and reports must surface these instead of reading the
+    /// terminal state as success.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_ids: Vec<String>,
+    /// Recorded failure reason per failed item id (from the durable task
+    /// progress checkpoint, e.g. "task failed: Anthropic API error (401
+    /// Unauthorized)"). Lets `plan_status` and schedulers explain *why* a node
+    /// failed (and classify waves of credential failures) instead of only
+    /// listing failed ids. Only failed items with a recorded reason appear.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub failed_reasons: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cycle_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1288,6 +601,60 @@ pub struct PlanGraphStatus {
     pub next_ready_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub newly_ready_ids: Vec<String>,
+}
+
+impl PlanGraphStatus {
+    pub fn empty_for_swarm(swarm_id: impl Into<String>) -> Self {
+        Self {
+            swarm_id: Some(swarm_id.into()),
+            version: 0,
+            item_count: 0,
+            ready_ids: Vec::new(),
+            blocked_ids: Vec::new(),
+            active_ids: Vec::new(),
+            completed_ids: Vec::new(),
+            failed_ids: Vec::new(),
+            failed_reasons: BTreeMap::new(),
+            cycle_ids: Vec::new(),
+            unresolved_dependency_ids: Vec::new(),
+            next_ready_ids: Vec::new(),
+            newly_ready_ids: Vec::new(),
+        }
+    }
+
+    pub fn from_versioned_plan(
+        swarm_id: impl Into<String>,
+        plan: &VersionedPlan,
+        next_ready_limit: Option<usize>,
+        newly_ready_ids: Vec<String>,
+    ) -> Self {
+        let graph = summarize_plan_graph(&plan.items);
+        let failed_reasons: BTreeMap<String, String> = graph
+            .failed_ids
+            .iter()
+            .filter_map(|id| {
+                plan.task_progress
+                    .get(id)
+                    .and_then(|progress| progress.checkpoint_summary.clone())
+                    .map(|reason| (id.clone(), reason))
+            })
+            .collect();
+        Self {
+            swarm_id: Some(swarm_id.into()),
+            version: plan.version,
+            item_count: plan.items.len(),
+            ready_ids: graph.ready_ids,
+            blocked_ids: graph.blocked_ids,
+            active_ids: graph.active_ids,
+            completed_ids: graph.completed_ids,
+            failed_ids: graph.failed_ids,
+            failed_reasons,
+            cycle_ids: graph.cycle_ids,
+            unresolved_dependency_ids: graph.unresolved_dependency_ids,
+            next_ready_ids: next_runnable_item_ids(&plan.items, next_ready_limit),
+            newly_ready_ids,
+        }
+    }
 }
 
 /// Swarm member status for lifecycle updates
@@ -1301,7 +668,11 @@ pub struct SwarmMemberStatus {
     /// Optional detail (task, error, etc.)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    /// Role: "agent", "coordinator", "worktree_manager"
+    /// Stable label of the task/role this member was spawned or assigned for.
+    /// Unlike `detail`, it is not overwritten by transient status updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_label: Option<String>,
+    /// Role: "agent" or "coordinator"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     /// Whether this member is a headless spawned session.
@@ -1313,6 +684,165 @@ pub struct SwarmMemberStatus {
     /// Seconds since the last status change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_age_secs: Option<u64>,
+    /// Recent streamed output tail for live inline rendering (last few lines of
+    /// the agent's in-progress assistant text). Only populated for swarm
+    /// members when inline streaming taps are active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tail: Option<String>,
+    /// Session id this member reports back to (its spawner/parent in the swarm
+    /// tree). Walking this chain reconstructs the spawn tree, which lets a
+    /// client scope the inline gallery to the subtree it actually spawned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_back_to_session_id: Option<String>,
+    /// Todo/plan progress as (completed, total) for this member, when known.
+    /// Surfaced on the inline swarm strip as a compact "C/T" counter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todo_progress: Option<(u32, u32)>,
+    /// Compact snapshot of this member's todo list (content + status), capped
+    /// by the producer. Rendered in the focused inline swarm panel so the
+    /// coordinator can see what each agent is working through.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub todo_items: Vec<SwarmTodoItem>,
+    /// Ephemeral runtime metadata used by the live swarm card.
+    #[serde(default, skip_serializing_if = "SwarmMemberRuntime::is_empty")]
+    pub runtime: SwarmMemberRuntime,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SwarmMemberRuntime {
+    /// Current turn's event-derived status. Absent for older producers and
+    /// sessions that have not emitted live telemetry. Never session totals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_status: Option<SwarmLiveStatus>,
+    /// Foreground blocking operation or user-authorization todo pause. A display reason,
+    /// not an automatically waking durable dependency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_reason: Option<String>,
+    /// Complete blocker derived from the worker's own unfinished todos. Kept
+    /// separate so stale foreground waits can never masquerade as todo gates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todo_blocked_reason: Option<String>,
+    /// Monotonic seconds spent in the current blocking operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_age_secs: Option<u64>,
+    /// Full ordered todo statuses, independent of the capped detail snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub todo_statuses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Human-facing credential route, such as "OAuth" or "API key".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_secs: Option<u64>,
+    /// Seconds since the worker's last tool event or token, so clients can
+    /// tell a working agent from one that has gone quiet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_age_secs: Option<u64>,
+    /// Tokens in the worker's context window as of its latest response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    /// Context window size for the worker's model, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<u64>,
+    /// Cumulative output tokens produced by the worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+}
+
+impl SwarmMemberRuntime {
+    fn is_empty(&self) -> bool {
+        self.live_status.is_none()
+            && self.wait_reason.is_none()
+            && self.todo_blocked_reason.is_none()
+            && self.wait_age_secs.is_none()
+            && self.todo_statuses.is_empty()
+            && self.model.is_none()
+            && self.provider.is_none()
+            && self.auth_method.is_none()
+            && self.effort.is_none()
+            && self.elapsed_secs.is_none()
+            && self.activity_age_secs.is_none()
+            && self.context_tokens.is_none()
+            && self.context_limit.is_none()
+            && self.output_tokens.is_none()
+    }
+}
+
+/// The same provider/tool event stream used by an opened worker, projected for
+/// lightweight observers. Unknown provider values stay absent, not inferred.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SwarmLiveStatus {
+    pub phase: String,
+    pub elapsed_ms: u64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    /// Tokens per second multiplied by 1000, measured over active streaming
+    /// time, excluding tools and connection establishment.
+    pub output_tps_milli: Option<u64>,
+    pub connection_type: Option<String>,
+    pub connection_phase: Option<String>,
+    pub status_detail: Option<String>,
+    pub tool_name: Option<String>,
+    pub tool_intent: Option<String>,
+    pub stop_reason: Option<String>,
+    pub stream_message_ended: bool,
+}
+
+/// Prefix marking a `StatusDetail` as a post-response turn step (the work the
+/// server does between a provider `MessageEnd` and the turn's terminal event).
+/// Clients show the step itself instead of a vague "finalizing" label.
+pub const TURN_STEP_DETAIL_PREFIX: &str = "turn-step: ";
+
+pub fn turn_step_detail(step: &str) -> String {
+    format!("{TURN_STEP_DETAIL_PREFIX}{step}")
+}
+
+pub fn parse_turn_step_detail(detail: &str) -> Option<&str> {
+    detail
+        .strip_prefix(TURN_STEP_DETAIL_PREFIX)
+        .map(str::trim)
+        .filter(|step| !step.is_empty())
+}
+
+/// One compact todo entry crossing the swarm status boundary. Only the
+/// display essentials travel; full todo metadata stays in the owning session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SwarmTodoItem {
+    pub content: String,
+    /// "pending", "in_progress", or "completed".
+    pub status: String,
+    /// The three most recent tool calls made while this todo was active.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_intents: Vec<SwarmToolIntent>,
+}
+
+/// Display-only tool activity nested beneath an active swarm todo.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SwarmToolIntent {
+    /// Internal correlation key used by the server to update a running call.
+    /// It is intentionally omitted from the wire payload.
+    #[serde(default, skip_serializing)]
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub intent: String,
+    /// "running", "completed", or "error".
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<SwarmToolProgress>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SwarmToolProgress {
+    pub current: u64,
+    pub total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
 }
 
 /// Status of a member being awaited by comm_await_members
@@ -1332,31 +862,46 @@ pub struct AwaitedMemberStatus {
 impl Request {
     pub fn id(&self) -> u64 {
         match self {
+            Request::RuntimeCommand { id, .. } => *id,
+            Request::ScreenContext { id, .. }
+            | Request::ConfigureTools { id, .. }
+            | Request::ListTools { id }
+            | Request::ToolResult { id, .. } => *id,
             Request::Message { id, .. } => *id,
             Request::Cancel { id } => *id,
             Request::BackgroundTool { id } => *id,
             Request::SoftInterrupt { id, .. } => *id,
-            Request::CancelSoftInterrupts { id } => *id,
+            Request::CancelSoftInterrupts { id, .. } => *id,
             Request::Clear { id } => *id,
             Request::Rewind { id, .. } => *id,
             Request::RewindUndo { id } => *id,
             Request::Ping { id } => *id,
             Request::GetState { id } => *id,
+            Request::GetTodos { id } => *id,
+            Request::ClientFocus { id, .. } => *id,
             Request::DebugCommand { id, .. } => *id,
             Request::ClientDebugCommand { id, .. } => *id,
             Request::ClientDebugResponse { id, .. } => *id,
-            Request::Subscribe { id, .. } => *id,
+            Request::Subscribe { id, .. } | Request::PrepareDisconnect { id } => *id,
             Request::GetHistory { id } => *id,
+            Request::GetModelCatalog { id, .. } => *id,
             Request::GetCompactedHistory { id, .. } => *id,
-            Request::Reload { id } => *id,
+            Request::Reload { id, .. } => *id,
+            Request::UpgradeRuntime { id, .. } => *id,
             Request::ResumeSession { id, .. } => *id,
+            Request::ResumeAllSessions { id } => *id,
             Request::NotifySession { id, .. } => *id,
+            Request::AppletAction { id, .. } => *id,
+            Request::CloseApplet { id, .. } => *id,
             Request::Transcript { id, .. } => *id,
+            Request::VoiceActivity { id, .. } => *id,
             Request::InputShell { id, .. } => *id,
             Request::CycleModel { id, .. } => *id,
             Request::RefreshModels { id } => *id,
             Request::SetModel { id, .. } => *id,
-            Request::SetSubagentModel { id, .. } => *id,
+            Request::SetContextCap { id, .. } => *id,
+            Request::SetRoute { id, .. } => *id,
+            Request::SetSubagentModel { id, .. } | Request::SetAgentModel { id, .. } => *id,
             Request::RunSubagent { id, .. } => *id,
             Request::SetReasoningEffort { id, .. } => *id,
             Request::SetServiceTier { id, .. } => *id,
@@ -1364,13 +909,20 @@ impl Request {
             Request::SetPremiumMode { id, .. } => *id,
             Request::SetFeature { id, .. } => *id,
             Request::SetCompactionMode { id, .. } => *id,
+            Request::RenameSession { id, .. } => *id,
+            Request::SetSessionEnv { id, .. } => *id,
+            Request::SetSessionSaved { id, .. } => *id,
+            Request::PersistSession { id } => *id,
             Request::Split { id } => *id,
             Request::Transfer { id } => *id,
             Request::Compact { id } => *id,
             Request::TriggerMemoryExtraction { id } => *id,
-            Request::NotifyAuthChanged { id } => *id,
+            Request::NotifyAuthChanged { id, .. } => *id,
             Request::SwitchAnthropicAccount { id, .. } => *id,
             Request::SwitchOpenAiAccount { id, .. } => *id,
+            Request::AccountUsage { id } => *id,
+            Request::InvalidateOpenAiUsage { id, .. } => *id,
+            Request::InvalidateAnthropicUsage { id, .. } => *id,
             Request::StdinResponse { id, .. } => *id,
             Request::AgentRegister { id, .. } => *id,
             Request::AgentTask { id, .. } => *id,
@@ -1381,11 +933,14 @@ impl Request {
             Request::CommMessage { id, .. } => *id,
             Request::CommList { id, .. } => *id,
             Request::CommListChannels { id, .. } => *id,
+            Request::CommListSwarms { id, .. } => *id,
+            Request::CommSetSwarmLabel { id, .. } => *id,
             Request::CommChannelMembers { id, .. } => *id,
             Request::CommProposePlan { id, .. } => *id,
             Request::CommApprovePlan { id, .. } => *id,
             Request::CommRejectPlan { id, .. } => *id,
             Request::CommSpawn { id, .. } => *id,
+            Request::CommListModels { id, .. } => *id,
             Request::CommStop { id, .. } => *id,
             Request::CommAssignRole { id, .. } => *id,
             Request::CommSummary { id, .. } => *id,
@@ -1402,6 +957,53 @@ impl Request {
             Request::CommAwaitMembers { id, .. } => *id,
         }
     }
+
+    pub fn is_lightweight_control_request(&self) -> bool {
+        matches!(
+            self,
+            Request::Ping { .. }
+                | Request::UpgradeRuntime { .. }
+                // Usage invalidation only touches process-wide caches, so a
+                // one-shot client can send it without subscribing to a session.
+                | Request::AccountUsage { .. }
+                | Request::InvalidateOpenAiUsage { .. }
+                | Request::InvalidateAnthropicUsage { .. }
+                // One-shot login clients report new credentials without a
+                // session. Subscribed connections still take the
+                // session-local path that also switches their model.
+                | Request::NotifyAuthChanged { .. }
+                | Request::NotifySession { .. }
+                | Request::AppletAction { .. }
+                | Request::CloseApplet { .. }
+                | Request::CommShare { .. }
+                | Request::CommRead { .. }
+                | Request::CommMessage { .. }
+                | Request::CommList { .. }
+                | Request::CommListChannels { .. }
+                | Request::CommListSwarms { .. }
+                | Request::CommSetSwarmLabel { .. }
+                | Request::CommChannelMembers { .. }
+                | Request::CommProposePlan { .. }
+                | Request::CommApprovePlan { .. }
+                | Request::CommRejectPlan { .. }
+                | Request::CommSpawn { .. }
+                | Request::CommListModels { .. }
+                | Request::CommStop { .. }
+                | Request::CommAssignRole { .. }
+                | Request::CommSummary { .. }
+                | Request::CommStatus { .. }
+                | Request::CommReport { .. }
+                | Request::CommPlanStatus { .. }
+                | Request::CommReadContext { .. }
+                | Request::CommResyncPlan { .. }
+                | Request::CommAssignTask { .. }
+                | Request::CommAssignNext { .. }
+                | Request::CommTaskControl { .. }
+                | Request::CommSubscribeChannel { .. }
+                | Request::CommUnsubscribeChannel { .. }
+                | Request::CommAwaitMembers { .. }
+        )
+    }
 }
 
 fn default_model_direction() -> i8 {
@@ -1415,9 +1017,64 @@ pub fn encode_event(event: &ServerEvent) -> String {
     json
 }
 
-/// Decode a request from a JSON string
+/// Encode the same newline-terminated JSON as [`encode_event`], reusing storage
+/// for ordinary streaming events. Oversized snapshots are not retained on the
+/// next call. Callers should also release buffers over 64 KiB after writing to
+/// avoid retaining a large final snapshot while the connection is idle.
+pub fn encode_event_into(event: &ServerEvent, buffer: &mut Vec<u8>) {
+    if buffer.capacity() > 64 * 1024 {
+        *buffer = Vec::new();
+    } else {
+        buffer.clear();
+    }
+    if serde_json::to_writer(&mut *buffer, event).is_err() {
+        buffer.clear();
+        buffer.extend_from_slice(b"{}");
+    }
+    buffer.push(b'\n');
+}
+
+/// Decode a request from a JSON string.
+///
+/// Handles a legacy/desktop compatibility shape where a model switch was sent as
+/// `{"type":"set_route","model":"..."}` (a bare model string under the
+/// `set_route` tag). The current protocol reserves the `set_route` tag for the
+/// structured [`Request::SetRoute`] variant (which carries a `selection`
+/// object), so this older shape is normalized into [`Request::SetModel`] here
+/// instead of via a serde `alias`. Using an alias would make `SetModel` also
+/// claim the `set_route` tag and, because serde dispatches internally-tagged
+/// enums by tag rather than by fields, shadow the structured variant entirely
+/// (every real route switch would then fail with `missing field \`model\``).
 pub fn decode_request(line: &str) -> Result<Request, serde_json::Error> {
-    serde_json::from_str(line)
+    match serde_json::from_str::<Request>(line) {
+        Ok(request) => Ok(request),
+        Err(error) => {
+            if let Some(request) = decode_legacy_set_route_model(line) {
+                Ok(request)
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Recognize the legacy `{"type":"set_route","id":N,"model":"..."}` shape and
+/// translate it into [`Request::SetModel`]. Returns `None` for anything else
+/// (including the current structured `set_route` payload that carries a
+/// `selection` object) so the original decode error is surfaced unchanged.
+fn decode_legacy_set_route_model(line: &str) -> Option<Request> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let obj = value.as_object()?;
+    if obj.get("type")?.as_str()? != "set_route" {
+        return None;
+    }
+    // The structured route switch carries `selection`; never reinterpret it.
+    if obj.contains_key("selection") {
+        return None;
+    }
+    let model = obj.get("model")?.as_str()?.to_string();
+    let id = obj.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+    Some(Request::SetModel { id, model })
 }
 
 #[cfg(test)]

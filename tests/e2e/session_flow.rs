@@ -48,13 +48,16 @@ async fn resume_session_restores_persisted_compaction_for_provider_context() -> 
                 cache_control: None,
             }],
         );
-        session.compaction = Some(StoredCompactionState {
-            summary_text: "Worked on Gemini OAuth reload fixes.".to_string(),
-            openai_encrypted_content: None,
-            covers_up_to_turn: 2,
-            original_turn_count: 2,
-            compacted_count: 2,
-        });
+        session.compaction = Some(
+            StoredCompactionState {
+                summary_text: "Worked on Gemini OAuth reload fixes.".to_string(),
+                openai_encrypted_content: None,
+                covers_up_to_turn: 2,
+                original_turn_count: 2,
+                compacted_count: 2,
+            }
+            .into(),
+        );
         session.save()?;
 
         wait_for_server_ready(&socket_path, &debug_socket_path).await?;
@@ -257,6 +260,7 @@ async fn test_clear_preserves_debug_for_resumed_debug_session() -> Result<()> {
 
     let debug_session_id = debug_create_headless_session(debug_socket_path.clone()).await?;
     let mut client = server::Client::connect_with_path(socket_path.clone()).await?;
+    subscribe_client(&mut client).await?;
     let resume_id = client.resume_session(&debug_session_id).await?;
 
     // Drain resume completion so clear() events are unambiguous.
