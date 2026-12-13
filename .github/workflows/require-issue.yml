@@ -27,6 +27,9 @@ concurrency:
 jobs:
   require-issue:
     name: Require Linked Issue
+    # The linked-issue rule is upstream's contribution policy; forks track
+    # issues elsewhere (same guard as preview-recovery.yml).
+    if: github.repository == '1jehuang/jcode'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

@@ -33,6 +33,9 @@ permissions:
 
 jobs:
   validate:
+    # Replays recovery against upstream's release tags (for example v0.96.0),
+    # which forks do not carry (same guard as preview-recovery.yml).
+    if: github.repository == '1jehuang/jcode'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

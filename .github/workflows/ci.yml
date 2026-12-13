@@ -451,6 +451,18 @@ jobs:
             --skip test_prompt_entry_shimmer_color_moves_across_positions \
             --skip right_fact_stack_uses_neutral_gray_except_for_context_usage
 
+      - name: Run serverless dashboard tests (Linux only)
+        if: runner.os == 'Linux'
+        shell: bash
+        # jcode-serverless-tui is a workspace member but not a dependency of the
+        # root package, so the root-package check, clippy and test steps above
+        # never compile it. Build and run its tests here so it keeps up with the
+        # workspace's ratatui and crossterm.
+        run: |
+          python3 .github/scripts/run_with_timeout.py 600 \
+            "$(rustup which cargo)" test --locked --target ${{ matrix.target }} \
+            -p jcode-serverless-tui
+
       - name: Compile integration test binaries
         shell: bash
         # Build the integration-test binaries up front (not counted against the

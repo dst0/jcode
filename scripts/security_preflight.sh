@@ -108,10 +108,14 @@ audit_ignores=(
   --ignore RUSTSEC-2026-0194 # quick-xml via wayland-scanner (proc-macro); parses trusted Wayland protocol XML at build time only, never untrusted input at runtime
   --ignore RUSTSEC-2026-0195 # quick-xml via wayland-scanner (proc-macro); same build-time-only exposure as RUSTSEC-2026-0194
 )
+# Unsound and yanked crates fail the check too: cargo-audit only warns on them
+# by default, which let lru 0.12/0.16 and rustix 1.1.3 (unsound) and four
+# yanked crates sit in Cargo.lock unnoticed.
+audit_deny=(--deny unsound --deny yanked)
 if command -v cargo-audit >/dev/null 2>&1; then
-  cargo audit "${audit_ignores[@]}"
+  cargo audit "${audit_deny[@]}" "${audit_ignores[@]}"
 elif cargo audit --version >/dev/null 2>&1; then
-  cargo audit "${audit_ignores[@]}"
+  cargo audit "${audit_deny[@]}" "${audit_ignores[@]}"
 else
   if [[ "$strict" -eq 1 ]]; then
     die "cargo-audit is not installed (install with: cargo install cargo-audit --locked)"
