@@ -117,8 +117,9 @@ default-features = false
 version = "0.4"
 default-features = false
 
+# ratatui-jcode: lru >= 0.18.2 fixes RUSTSEC-2026-0002 and RUSTSEC-2026-0253 (unsound).
 [dependencies.lru]
-version = "0.16"
+version = "0.18.2"
 
 [dependencies.palette]
 version = "0.7"
